@@ -4,6 +4,7 @@ use super::{
     codex::{Kind, Pairing},
     config,
     normalize::{Batch, Sample},
+    rollup,
 };
 use rusqlite::{Connection, OpenFlags, params};
 use std::{
@@ -61,6 +62,7 @@ pub(super) fn open(path: &Path) -> Result<Connection, Error> {
          ) STRICT;
          CREATE INDEX IF NOT EXISTS ratings_updated ON ratings(updated_ns);",
     )?;
+    rollup::create(&conn)?;
     migrate(&mut conn)?;
     // Bound retained data volume even when all samples are inside the retention window.
     let page_size: u32 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
@@ -87,24 +89,39 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
     Ok(())
 }
 
-/// Hold the service lock before opening its private database.
-pub(super) fn prepare(directory: &Path) -> Result<(std::fs::File, Connection), Error> {
+/// Hold the service lock before opening its private database, then bring rollups up to date
+/// with the raw samples. Returns the number of backfilled days.
+pub(super) fn prepare(directory: &Path) -> Result<(std::fs::File, Connection, usize), Error> {
     config::private_dir(directory)?;
     let lock = config::lock(&directory.join("writer.lock"))?;
-    let conn = open(&directory.join("stats.sqlite3"))?;
-    Ok((lock, conn))
+    let mut conn = open(&directory.join("stats.sqlite3"))?;
+    let days = rollup::backfill(&mut conn)?;
+    Ok((lock, conn, days))
 }
 
-/// Commit the whole batch before publishing pairing state or returning row counts.
+/// Rows stored by one committed batch.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Stored {
+    /// Newly stored samples.
+    pub inserted: usize,
+    /// Samples already present.
+    pub duplicate: usize,
+    /// Hour and day rollup rows written.
+    pub rollup_upserts: usize,
+}
+
+/// Commit the whole batch, with the rollups of its newly stored samples, before publishing
+/// pairing state or returning row counts.
 pub(super) fn insert(
     conn: &mut Connection,
     pairing: &mut Pairing,
     batch: &mut Batch,
-) -> Result<(usize, usize), Error> {
+) -> Result<Stored, Error> {
     let mut staged = (!batch.codex.is_empty()).then(|| pairing.clone());
     let tx = conn.transaction()?;
     let mut inserted = 0;
     let total = batch.sample_count();
+    let mut pending = rollup::Pending::default();
     {
         let mut statement = tx.prepare_cached(
             "INSERT INTO samples (
@@ -114,8 +131,12 @@ pub(super) fn insert(
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(harness, request_digest) DO NOTHING",
         )?;
-        let mut insert_sample = |sample: &Sample, duration_ms, source| {
-            statement.execute(params![
+        // Only a row this statement actually inserted reaches the rollups, so replays never count.
+        let mut insert_sample = |sample: &Sample,
+                                 duration_ms: Option<f64>,
+                                 source: Option<&str>|
+         -> Result<usize, Error> {
+            let added = statement.execute(params![
                 sample.harness,
                 sample.digest.as_slice(),
                 sample.time_ns,
@@ -132,7 +153,11 @@ pub(super) fn insert(
                 sample.ttft_ms,
                 source,
                 sample.reasoning_tokens,
-            ])
+            ])?;
+            if added == 1 {
+                pending.sample(sample, duration_ms, source == Some("estimated"));
+            }
+            Ok(added)
         };
         for sample in &batch.samples {
             inserted += insert_sample(sample, sample.duration_ms, Some("exact"))?;
@@ -154,11 +179,16 @@ pub(super) fn insert(
             }
         }
     }
+    let rollup_upserts = pending.flush(&tx)?;
     tx.commit()?;
     if let Some(staged) = staged {
         *pairing = staged;
     }
-    Ok((inserted, total - inserted))
+    Ok(Stored {
+        inserted,
+        duplicate: total - inserted,
+        rollup_upserts,
+    })
 }
 
 /// Record a rating, replacing any earlier one for the same Run id and keeping its first-rated time.
@@ -201,8 +231,9 @@ pub(super) fn rate(conn: &mut Connection, rating: &Rating, now: i64) -> Result<b
     Ok(replaced)
 }
 
-/// Expire at most 512 samples and 512 ratings, preserving each exact inclusive retention boundary.
-pub(super) fn expire(conn: &Connection, now: i64) -> Result<usize, Error> {
+/// Expire at most 512 samples, 512 ratings and 512 rows per rollup table, preserving each exact
+/// inclusive retention boundary. Returns expired (samples + ratings, rollup rows).
+pub(super) fn expire(conn: &Connection, now: i64) -> Result<(usize, usize), Error> {
     let samples = conn.execute(
         "DELETE FROM samples WHERE rowid IN (
              SELECT rowid FROM samples WHERE time_ns < ? ORDER BY time_ns LIMIT 512
@@ -215,7 +246,8 @@ pub(super) fn expire(conn: &Connection, now: i64) -> Result<usize, Error> {
          )",
         [now - RATING_RETENTION_NS],
     )?;
-    Ok(samples + ratings)
+    let rollups = rollup::expire(conn, now)?;
+    Ok((samples + ratings, rollups))
 }
 
 /// Open an isolated read-only connection with a short bound on lock contention.
@@ -414,7 +446,7 @@ mod tests {
             rate(&mut conn, &rating, time).expect("rate");
         }
         // A 31-day-old sample is gone after the sample window but its rating is untouched.
-        assert_eq!(expire(&conn, now).expect("expire"), 1);
+        assert_eq!(expire(&conn, now).expect("expire"), (1, 0));
         let left: Vec<String> = conn
             .prepare("SELECT agent_id FROM ratings ORDER BY updated_ns")
             .expect("query")
@@ -458,19 +490,53 @@ mod tests {
             ],
             ..Batch::default()
         };
+        let first = insert(&mut conn, &mut Pairing::default(), &mut batch).expect("insert");
+        assert_eq!((first.inserted, first.duplicate), (3, 0));
+        let replay = insert(&mut conn, &mut Pairing::default(), &mut batch).expect("replay");
         assert_eq!(
-            insert(&mut conn, &mut Pairing::default(), &mut batch).expect("insert"),
-            (3, 0)
+            (replay.inserted, replay.duplicate, replay.rollup_upserts),
+            (0, 3, 0)
         );
-        assert_eq!(
-            insert(&mut conn, &mut Pairing::default(), &mut batch).expect("replay"),
-            (0, 3)
-        );
-        assert_eq!(expire(&conn, now).expect("expire"), 1);
+        // The hour before the boundary hour goes with its sample; the boundary hour stays.
+        assert_eq!(expire(&conn, now).expect("expire"), (1, 1));
+        let hours: Vec<i64> = conn
+            .prepare("SELECT start_ns FROM rollup_hour ORDER BY start_ns")
+            .expect("query")
+            .query_map([], |row| row.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("hours");
+        assert_eq!(hours, [boundary]);
         let oldest: i64 = conn
             .query_row("SELECT min(time_ns) FROM samples", [], |row| row.get(0))
             .expect("remaining boundary");
         assert_eq!(oldest, boundary);
+    }
+
+    /// Service start backfills a database written by the previous version once.
+    #[test]
+    fn prepare_backfills_previous_database() {
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().expect("temp root"))
+            .expect("temp directory");
+        let state = dir.path().join("state");
+        config::private_dir(&state).expect("state directory");
+        let mut conn = open(&state.join("stats.sqlite3")).expect("database");
+        let mut batch = Batch {
+            samples: vec![sample(1, HOUR_NS), sample(2, 30 * HOUR_NS)],
+            ..Batch::default()
+        };
+        insert(&mut conn, &mut Pairing::default(), &mut batch).expect("insert");
+        conn.execute_batch("DELETE FROM rollup_hour; DELETE FROM rollup_day; DELETE FROM meta;")
+            .expect("previous version state");
+        drop(conn);
+        let (lock, conn, days) = prepare(&state).expect("prepare");
+        assert_eq!(days, 2);
+        let calls: i64 = conn
+            .query_row("SELECT sum(calls) FROM rollup_day", [], |row| row.get(0))
+            .expect("rollups");
+        assert_eq!(calls, 2);
+        drop((lock, conn));
+        assert_eq!(prepare(&state).expect("restart").2, 0);
     }
 
     /// Force SQLite's FULL path and verify the whole failed transaction rolls back.
@@ -484,10 +550,8 @@ mod tests {
             samples: vec![sample(0, HOUR_NS)],
             ..Batch::default()
         };
-        assert_eq!(
-            insert(&mut conn, &mut Pairing::default(), &mut first).expect("baseline"),
-            (1, 0)
-        );
+        let baseline = insert(&mut conn, &mut Pairing::default(), &mut first).expect("baseline");
+        assert_eq!((baseline.inserted, baseline.rollup_upserts), (1, 2));
         let pages: u32 = conn
             .pragma_query_value(None, "page_count", |row| row.get(0))
             .expect("page count");
@@ -501,15 +565,21 @@ mod tests {
             insert(&mut conn, &mut Pairing::default(), &mut batch),
             Err(Error("disk_full"))
         ));
-        let rows: i64 = conn
-            .query_row("SELECT count(*) FROM samples", [], |row| row.get(0))
-            .expect("row count");
-        assert_eq!(rows, 1);
+        // Raw rows and both rollups roll back together.
+        let counts = |conn: &Connection| -> (i64, i64, i64) {
+            conn.query_row(
+                "SELECT (SELECT count(*) FROM samples), (SELECT sum(calls) FROM rollup_hour),
+                        (SELECT sum(calls) FROM rollup_day)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("row counts")
+        };
+        assert_eq!(counts(&conn), (1, 1, 1));
         conn.pragma_update(None, "max_page_count", pages + 64)
             .expect("relax SQLite cap");
-        assert_eq!(
-            insert(&mut conn, &mut Pairing::default(), &mut batch).expect("retry"),
-            (255, 0)
-        );
+        let retry = insert(&mut conn, &mut Pairing::default(), &mut batch).expect("retry");
+        assert_eq!((retry.inserted, retry.duplicate), (255, 0));
+        assert_eq!(counts(&conn), (256, 256, 256));
     }
 }

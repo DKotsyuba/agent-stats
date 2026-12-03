@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.4.0
+
+### Added
+
+- Hourly and daily rollups per harness, provider, model and effort are written in the same
+  transaction as each newly stored sample (duplicates never count; a failed batch leaves no
+  partial rollup). Hourly rollups are kept 30 days like raw samples; daily rollups are kept
+  400 days. On first start the service rebuilds rollups from the stored raw samples, one UTC
+  day per transaction, before its listeners bind.
+- `model_stats` and `model_series` add `window_start_unix_ns`, `percentile_method`
+  (`log_buckets_1pct`) and a `p95` in every distribution. The socket and CLI accept `90d` and
+  `365d` windows, served from daily rollups starting at the first whole UTC day; hourly series
+  for them return `invalid_bucket`. The MCP tool keeps `24h`, `7d` and `30d`.
+- Status counters add `rollup_upserts`, `rollup_backfill_days` and `pruned_rollups`.
+
+### Changed
+
+- Reads use hourly rollups for whole hours and raw samples only for the partial hours at the
+  window ends, so 7d and 30d reads no longer fail with `query_too_large` at 100,000 samples.
+  `count`, `min`, `max` and `mean` stay exact; p10, median, p90 and p95 are now within 1%
+  relative of the exact value (mergeable log-bucket histograms) instead of exact.
+
 ## 0.3.0
 
 ### Added

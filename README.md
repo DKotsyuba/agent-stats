@@ -1,8 +1,9 @@
 # agent-stats
 
 Agent Stats records per-model Claude Code and Codex performance via authenticated
-loopback OTLP/HTTP. It keeps 30 days of raw samples in private SQLite and serves
-speed and time-to-first-token aggregates over a peer-UID-authorized Unix socket.
+loopback OTLP/HTTP. It keeps 30 days of raw samples and hourly rollups and 400 days
+of daily rollups in private SQLite, and serves speed and time-to-first-token
+aggregates over a peer-UID-authorized Unix socket.
 Orchestrators can also rate delegated results; ratings are kept 90 days and
 `model_stats` reports acceptance rates beside speed.
 Speed aggregates that include estimated Codex durations carry the
@@ -93,7 +94,7 @@ cargo xtask package verify dist/agent-stats-0.1.0-aarch64-apple-darwin
 The bundle executable accepts `self-install --bundle PATH --home ABS_PATH --bin-dir ABS_PATH`.
 Create the bin directory explicitly. Installation preserves immutable versions, never restarts
 services and does not edit MCP host configuration. `releases use VERSION` verifies and selects
-a retained compatible version. Binary rollback preserves the service database and credentials. The installer preserves user data. The service expires raw samples after 30 days and ratings after 90 days.
+a retained compatible version. Binary rollback preserves the service database and credentials. The installer preserves user data. The service expires raw samples and hourly rollups after 30 days, daily rollups after 400 days and ratings after 90 days. Rollups are built from the raw samples when 0.4.0 first starts; a later downgrade and re-upgrade needs the `meta` row `rollup_definition` deleted so they are rebuilt.
 
 CI restores Cargo dependency builds and a versioned cargo-deny tool cache. Successful
 main check jobs warm the check cache; an independent main-only package job warms

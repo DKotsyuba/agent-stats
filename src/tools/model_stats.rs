@@ -194,7 +194,11 @@ mod unix {
 
     /// Read a bounded socket reply and select safe recovery text for known errors.
     pub(super) async fn call(args: Value, templates: &Templates, socket: &Path) -> CallToolResult {
-        let Ok(args) = serde_json::from_value::<Arguments>(args) else {
+        // The MCP contract keeps the 24h, 7d and 30d windows; longer ones are socket/CLI only.
+        let Some(args) = serde_json::from_value::<Arguments>(args)
+            .ok()
+            .filter(|args| matches!(args.window, Window::Day | Window::Week | Window::Month))
+        else {
             return error(
                 "ERROR invalid_arguments: use window 24h, 7d or 30d; group_by model, provider+model, harness+model or model+effort; and an optional exact model.",
             );
@@ -338,6 +342,29 @@ mod unix {
                     .text
                     .contains("ask the operator to add your user to agent-stats-read")
             );
+        }
+
+        /// Socket-only windows stay outside the MCP contract and fail before any socket call.
+        #[tokio::test]
+        async fn model_stats_rejects_socket_only_windows() {
+            let templates = Templates::new(&[("model_stats", TEMPLATE)]).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            for window in ["90d", "365d"] {
+                let result = call(
+                    json!({"window": window}),
+                    &templates,
+                    &root.path().join("missing.sock"),
+                )
+                .await;
+                assert_eq!(result.is_error, Some(true));
+                assert!(
+                    result.content[0]
+                        .as_text()
+                        .unwrap()
+                        .text
+                        .starts_with("ERROR invalid_arguments")
+                );
+            }
         }
     }
 }
