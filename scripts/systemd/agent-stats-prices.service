@@ -1,0 +1,17 @@
+[Unit]
+Description=Refresh Agent Stats API prices from the public OpenRouter price list
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=agent-stats-prices
+StateDirectoryMode=0755
+UMask=0022
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/agent-stats/openrouter-prices.py /var/lib/agent-stats-prices/prices.toml
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6
