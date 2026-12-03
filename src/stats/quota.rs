@@ -42,6 +42,71 @@ const MIN_CONSUMED_PP: f64 = 2.0;
 const MAX_RISE_PP: f64 = 1.0;
 /// Rows deleted per table in one expiry pass.
 const EXPIRY_BATCH: i64 = 512;
+/// Seconds of a week: the shortest window a subscription cost is based on.
+pub(super) const WEEK_S: i64 = 604_800;
+/// Seconds of a monthly plan period.
+const MONTH_S: f64 = 30.44 * 86_400.0;
+/// Seconds of a yearly plan period.
+const YEAR_S: f64 = 365.25 * 86_400.0;
+
+/// The owner-entered subscription plan of one account, as carried by `pace_snapshot`.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Plan {
+    pub price_usd: f64,
+    pub period: String,
+    pub set_at_ns: i64,
+}
+
+impl Plan {
+    /// Parse an account's `plan`; absent, null or invalid means no plan.
+    fn parse(value: &Value) -> Option<Self> {
+        let price_usd = value["price_usd"]
+            .as_f64()
+            .filter(|price| price.is_finite() && *price > 0.0 && *price <= 10_000.0)?;
+        let period = match value["period"].as_str()? {
+            period @ ("month" | "year") => period,
+            _ => return None,
+        };
+        Some(Self {
+            price_usd,
+            period: period.into(),
+            set_at_ns: seconds_ns(&value["set_at"]).unwrap_or(0),
+        })
+    }
+
+    /// Price of the quota share of a window of `period_s` seconds.
+    pub fn window_price(&self, period_s: i64) -> f64 {
+        let base = match self.period.as_str() {
+            "year" => YEAR_S,
+            _ => MONTH_S,
+        };
+        self.price_usd * period_s as f64 / base
+    }
+}
+
+/// The account of a quota key `<account>::<lane>`.
+pub(super) fn account(key: &str) -> &str {
+    key.split_once("::").map_or(key, |(account, _)| account)
+}
+
+/// The latest plan of each account that has one.
+pub(super) fn plans(conn: &Connection) -> Result<BTreeMap<String, Plan>, Error> {
+    let mut statement =
+        conn.prepare("SELECT account, price_usd, period, set_at_ns FROM quota_plans")?;
+    let mut rows = statement.query([])?;
+    let mut out = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        out.insert(
+            row.get(0)?,
+            Plan {
+                price_usd: row.get(1)?,
+                period: row.get(2)?,
+                set_at_ns: row.get(3)?,
+            },
+        );
+    }
+    Ok(out)
+}
 
 /// Create the poll, cycle and calibration tables if they are absent.
 pub(super) fn create(conn: &Connection) -> Result<(), Error> {
@@ -88,6 +153,12 @@ pub(super) fn create(conn: &Connection) -> Result<(), Error> {
              upper_bound INTEGER NOT NULL,
              last_reset_ns INTEGER,
              PRIMARY KEY (quota_key, period_label)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS quota_plans (
+             account TEXT PRIMARY KEY,
+             price_usd REAL NOT NULL,
+             period TEXT NOT NULL,
+             set_at_ns INTEGER NOT NULL
          ) STRICT;",
     )?;
     Ok(())
@@ -112,6 +183,8 @@ pub(super) struct Poll {
     pub reset_ns: i64,
     pub observed_ns: i64,
     pub owner_reserve: bool,
+    /// The account's subscription plan, when the owner entered one.
+    pub plan: Option<Plan>,
 }
 
 /// Convert finite, non-negative epoch seconds to nanoseconds.
@@ -140,6 +213,7 @@ pub(super) fn parse_snapshot(result: &Value) -> Result<Vec<Poll>, Error> {
         let owner_reserve = account["bindings"]
             .as_array()
             .is_some_and(|bindings| bindings.iter().any(|binding| !binding["reserve"].is_null()));
+        let plan = Plan::parse(&account["plan"]);
         for window in account["windows"].as_array().into_iter().flatten() {
             let (Some(lane), Some(kind)) = (window["lane"].as_str(), window["window"].as_str())
             else {
@@ -172,6 +246,7 @@ pub(super) fn parse_snapshot(result: &Value) -> Result<Vec<Poll>, Error> {
                 reset_ns: (reset + RESET_GRAIN_NS / 2).div_euclid(RESET_GRAIN_NS) * RESET_GRAIN_NS,
                 observed_ns: observed,
                 owner_reserve,
+                plan: plan.clone(),
             });
         }
     }
@@ -238,6 +313,24 @@ pub(super) fn store(
                 poll.reset_ns,
                 poll.owner_reserve,
                 now,
+            ])?;
+        }
+    }
+    {
+        let mut upsert = tx.prepare_cached(
+            "INSERT INTO quota_plans (account, price_usd, period, set_at_ns) VALUES (?, ?, ?, ?)
+             ON CONFLICT(account) DO UPDATE SET price_usd = excluded.price_usd,
+                 period = excluded.period, set_at_ns = excluded.set_at_ns",
+        )?;
+        for (account, plan) in polls
+            .iter()
+            .filter_map(|poll| Some((account(&poll.key), poll.plan.as_ref()?)))
+        {
+            upsert.execute(params![
+                account,
+                plan.price_usd,
+                plan.period,
+                plan.set_at_ns
             ])?;
         }
     }
@@ -427,6 +520,13 @@ struct Cycle {
 }
 
 impl Cycle {
+    /// Whether the observed span is sufficient, whatever the driver.
+    fn well_covered(&self) -> bool {
+        self.coverage >= MIN_COVERAGE
+            && self.consumed >= MIN_CONSUMED_PP
+            && self.max_rise <= MAX_RISE_PP
+    }
+
     /// `k = consumed / D` for a well-covered cycle and driver.
     fn k(&self, driver: Driver) -> Option<f64> {
         let d = self.d[driver as usize]?;
@@ -611,6 +711,7 @@ fn validate(
 /// Calibration of one quota key and period label, as read by `task_stats`.
 #[derive(Clone, Debug)]
 pub(super) struct Calibration {
+    pub period_s: i64,
     pub driver: Option<Driver>,
     pub k: Option<f64>,
     pub cycles: i64,
@@ -624,22 +725,23 @@ pub(super) fn calibrations(
     conn: &Connection,
 ) -> Result<BTreeMap<String, BTreeMap<String, Calibration>>, Error> {
     let mut statement = conn.prepare(
-        "SELECT quota_key, period_label, driver, k, cycles, validation_n, median_rel_error,
+        "SELECT quota_key, period_label, period_s, driver, k, cycles, validation_n, median_rel_error,
                 upper_bound FROM quota_calibration",
     )?;
     let mut rows = statement.query([])?;
     let mut out: BTreeMap<String, BTreeMap<String, Calibration>> = BTreeMap::new();
     while let Some(row) = rows.next()? {
-        let driver: Option<String> = row.get(2)?;
+        let driver: Option<String> = row.get(3)?;
         out.entry(row.get(1)?).or_default().insert(
             row.get(0)?,
             Calibration {
+                period_s: row.get(2)?,
                 driver: driver.as_deref().and_then(Driver::parse),
-                k: row.get(3)?,
-                cycles: row.get(4)?,
-                validation_n: row.get(5)?,
-                median_rel_error: row.get(6)?,
-                upper_bound: row.get(7)?,
+                k: row.get(4)?,
+                cycles: row.get(5)?,
+                validation_n: row.get(6)?,
+                median_rel_error: row.get(7)?,
+                upper_bound: row.get(8)?,
             },
         );
     }
@@ -653,25 +755,93 @@ pub(super) fn report(conn: &Connection) -> Result<Value, Error> {
                 median_rel_error, p90_rel_error, upper_bound, last_reset_ns
          FROM quota_calibration ORDER BY quota_key, period_label",
     )?;
-    let keys = statement
+    let keys: Vec<(String, String, i64, Value)> = statement
         .query_map([], |row| {
-            Ok(json!({
-                "quota_key": row.get::<_, String>(0)?,
-                "period_label": row.get::<_, String>(1)?,
-                "period_seconds": row.get::<_, i64>(2)?,
-                "driver": row.get::<_, Option<String>>(3)?,
-                "k": row.get::<_, Option<f64>>(4)?,
-                "cycles": row.get::<_, i64>(5)?,
-                "k_cv": row.get::<_, Option<f64>>(6)?,
-                "validation_n": row.get::<_, i64>(7)?,
-                "median_rel_error": row.get::<_, Option<f64>>(8)?,
-                "p90_rel_error": row.get::<_, Option<f64>>(9)?,
-                "upper_bound": row.get::<_, bool>(10)?,
-                "last_reset_unix_ns": row.get::<_, Option<i64>>(11)?.map(|ns| ns.to_string()),
-            }))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                json!({
+                    "quota_key": row.get::<_, String>(0)?,
+                    "period_label": row.get::<_, String>(1)?,
+                    "period_seconds": row.get::<_, i64>(2)?,
+                    "driver": row.get::<_, Option<String>>(3)?,
+                    "k": row.get::<_, Option<f64>>(4)?,
+                    "cycles": row.get::<_, i64>(5)?,
+                    "k_cv": row.get::<_, Option<f64>>(6)?,
+                    "validation_n": row.get::<_, i64>(7)?,
+                    "median_rel_error": row.get::<_, Option<f64>>(8)?,
+                    "p90_rel_error": row.get::<_, Option<f64>>(9)?,
+                    "upper_bound": row.get::<_, bool>(10)?,
+                    "last_reset_unix_ns": row.get::<_, Option<i64>>(11)?.map(|ns| ns.to_string()),
+                }),
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({"keys": keys}))
+    // Subscription value (§13.3) needs the owner's plan and the finished cycles.
+    let plans = plans(conn)?;
+    let mut cycles: BTreeMap<(String, i64), Vec<Cycle>> = BTreeMap::new();
+    {
+        let mut statement = conn.prepare(
+            "SELECT quota_key, period_s, consumed_pp, coverage, max_rise, d_usd FROM quota_cycles",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            cycles
+                .entry((row.get(0)?, row.get(1)?))
+                .or_default()
+                .push(Cycle {
+                    window: String::new(),
+                    reset_ns: 0,
+                    consumed: row.get(2)?,
+                    coverage: row.get(3)?,
+                    max_rise: row.get(4)?,
+                    d: [row.get(5)?, None],
+                });
+        }
+    }
+    let keys: Vec<Value> = keys
+        .into_iter()
+        .map(|(key, _, period_s, mut entry)| {
+            let plan = plans.get(account(&key));
+            entry["plan_price_usd"] = plan.map_or(Value::Null, |plan| json!(plan.price_usd));
+            entry["plan_period"] = plan.map_or(Value::Null, |plan| json!(plan.period));
+            let value = plan.and_then(|plan| {
+                cycles
+                    .get(&(key.clone(), period_s))
+                    .and_then(|cycles| value_ratio(cycles, plan, period_s))
+            });
+            entry["api_value_per_subscription_usd"] =
+                value.map_or(Value::Null, |(ratio, _)| json!(ratio));
+            entry["api_value_cycles"] = value.map_or(Value::Null, |(_, count)| json!(count));
+            entry
+        })
+        .collect();
+    let listed: Vec<Value> = plans
+        .iter()
+        .map(|(account, plan)| {
+            json!({"account": account, "price_usd": plan.price_usd, "period": plan.period,
+                   "set_at_unix_s": plan.set_at_ns as f64 / 1e9})
+        })
+        .collect();
+    Ok(json!({"keys": keys, "plans": listed}))
+}
+
+/// Dollars of API list value that one subscription dollar buys on one window: the API dollars of
+/// the well-covered cycles divided by the quota fraction they consumed, per window of plan price.
+/// `(ratio, cycles)`; `None` without such a cycle.
+fn value_ratio(cycles: &[Cycle], plan: &Plan, period_s: i64) -> Option<(f64, usize)> {
+    let mut count = 0;
+    let mut usd = 0.0;
+    let mut fraction = 0.0;
+    for cycle in cycles {
+        if let Some(d_usd) = cycle.d[0].filter(|_| cycle.well_covered()) {
+            count += 1;
+            usd += d_usd;
+            fraction += cycle.consumed / 100.0;
+        }
+    }
+    (count > 0).then(|| (usd / fraction / plan.window_price(period_s), count))
 }
 
 /// The estimate for one task and label: the largest `driver × k` over its calibrated keys.
@@ -693,6 +863,41 @@ pub(super) fn estimate_task<'a>(
             Some((value, key, calibration))
         })
         .max_by(|left, right| left.0.total_cmp(&right.0))
+}
+
+/// Subscription cost of one task: its quota estimate on its longest calibrated window of at least
+/// a week, priced as the share of the contributing account's plan. Returns `(cost, label, cycles)`;
+/// `None` without such a window (a 5-hour estimate alone is skipped) or without a plan.
+pub(super) fn subscription_cost<'a>(
+    record: &Record,
+    usd: Option<f64>,
+    calibrations: &'a BTreeMap<String, BTreeMap<String, Calibration>>,
+    plans: &BTreeMap<String, Plan>,
+) -> Option<(f64, &'a str, i64)> {
+    let mut best: Option<(i64, f64, &'a str, i64, &str)> = None;
+    for (label, keys) in calibrations {
+        let Some((value, key, calibration)) = estimate_task(record, usd, keys) else {
+            continue;
+        };
+        if calibration.period_s < WEEK_S {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(period_s, ..)| *period_s < calibration.period_s)
+        {
+            best = Some((
+                calibration.period_s,
+                value,
+                label.as_str(),
+                calibration.cycles,
+                account(key),
+            ));
+        }
+    }
+    let (period_s, value, label, cycles, account) = best?;
+    let plan = plans.get(account)?;
+    Some((value / 100.0 * plan.window_price(period_s), label, cycles))
 }
 
 #[cfg(test)]
@@ -734,6 +939,164 @@ mod tests {
         assert_eq!(polls[1].key, "sub::secondary");
         assert!(polls[1].owner_reserve);
         assert!(parse_snapshot(&json!({"schema_version": 2, "accounts": []})).is_err());
+    }
+
+    /// A plan is carried per poll of its account; absent, null and invalid plans are none.
+    #[test]
+    fn plan_parsing_and_window_price() {
+        let snapshot = json!({"schema_version": 1, "accounts": [
+            {"account": "acct", "windows": [
+                {"lane": "primary", "window": "seven_day", "period_seconds": 604800.0,
+                 "remaining_percent": 97.0, "reset_at": 1796878799.665, "observed_at": 1796320000.0}],
+             "plan": {"account": "acct", "price_usd": 200.0, "period": "month", "note": "Max",
+                      "set_at": 1796212800.0, "set_by_uid": 1000, "revision": 4}},
+            {"account": "free", "windows": [
+                {"lane": "primary", "window": "seven_day", "period_seconds": 604800.0,
+                 "remaining_percent": 97.0, "reset_at": 1796878799.665, "observed_at": 1796320000.0}],
+             "plan": null}]});
+        let polls = parse_snapshot(&snapshot).expect("snapshot");
+        let plan = polls[0].plan.as_ref().expect("plan");
+        assert_eq!((plan.price_usd, plan.period.as_str()), (200.0, "month"));
+        assert_eq!(plan.set_at_ns, 1_796_212_800_000_000_000);
+        assert!(polls[1].plan.is_none());
+        for invalid in [
+            json!({"price_usd": 0.0, "period": "month"}),
+            json!({"price_usd": 200.0, "period": "week"}),
+            json!({"period": "month"}),
+            Value::Null,
+        ] {
+            assert_eq!(Plan::parse(&invalid), None);
+        }
+        assert_eq!(account("acct::primary"), "acct");
+        assert_eq!(account("acct"), "acct");
+        // A weekly window is 7/30.44 of a monthly plan, a 30-day window 30/30.44, a monthly
+        // plan's price once; a yearly plan is prorated over 365.25 days.
+        let month = Plan {
+            price_usd: 200.0,
+            period: "month".into(),
+            set_at_ns: 0,
+        };
+        let near = |value: f64, want: f64| assert!((value - want).abs() < 1e-9, "{value}");
+        near(month.window_price(WEEK_S), 200.0 * 7.0 / 30.44);
+        near(month.window_price(2_592_000), 200.0 * 30.0 / 30.44);
+        near(
+            Plan {
+                period: "year".into(),
+                price_usd: 2000.0,
+                set_at_ns: 0,
+            }
+            .window_price(WEEK_S),
+            2000.0 * 7.0 / 365.25,
+        );
+    }
+
+    /// API value per subscription dollar comes from well-covered cycles with a USD driver only.
+    #[test]
+    fn subscription_value_ratio() {
+        let cycle = |consumed: f64, coverage: f64, usd: Option<f64>| Cycle {
+            window: "seven_day".into(),
+            reset_ns: 0,
+            consumed,
+            coverage,
+            max_rise: 0.0,
+            d: [usd, Some(100.0)],
+        };
+        let cycles = [
+            cycle(10.0, 0.9, Some(20.0)),
+            cycle(10.0, 0.5, Some(500.0)),
+            cycle(10.0, 0.9, Some(30.0)),
+            cycle(20.0, 0.9, Some(40.0)),
+        ];
+        let plan = Plan {
+            price_usd: 200.0,
+            period: "month".into(),
+            set_at_ns: 0,
+        };
+        // $90 of API work used 40% of a week; the week's plan price is 200 × 7/30.44.
+        let (ratio, count) = value_ratio(&cycles, &plan, WEEK_S).expect("ratio");
+        assert_eq!(count, 3);
+        assert!(
+            (ratio - 225.0 / (200.0 * 7.0 / 30.44)).abs() < 1e-9,
+            "{ratio}"
+        );
+        // Missing calibration, missing prices and no plan give no ratio.
+        assert!(value_ratio(&[], &plan, WEEK_S).is_none());
+        assert!(value_ratio(&cycles[1..2], &plan, WEEK_S).is_none());
+        assert!(value_ratio(&[cycle(10.0, 0.9, None)], &plan, WEEK_S).is_none());
+    }
+
+    /// The subscription cost uses the longest calibrated window of at least a week and needs a
+    /// plan on the contributing account.
+    #[test]
+    fn subscription_cost_basis() {
+        let calibration = |period_s: i64, k: f64| Calibration {
+            period_s,
+            driver: Some(Driver::Usd),
+            k: Some(k),
+            cycles: 4,
+            validation_n: 0,
+            median_rel_error: None,
+            upper_bound: false,
+        };
+        let mut record: Record =
+            serde_json::from_str(include_str!("../../tests/fixtures/task-record.json"))
+                .expect("record");
+        record.quota_keys = vec!["acct::primary".into()];
+        let calibrations =
+            |labels: &[(&str, i64, f64)]| -> BTreeMap<String, BTreeMap<String, Calibration>> {
+                labels
+                    .iter()
+                    .map(|(name, period_s, k)| {
+                        (
+                            name.to_string(),
+                            BTreeMap::from([("acct::primary".into(), calibration(*period_s, *k))]),
+                        )
+                    })
+                    .collect()
+            };
+        let plans = BTreeMap::from([(
+            "acct".to_owned(),
+            Plan {
+                price_usd: 200.0,
+                period: "month".into(),
+                set_at_ns: 0,
+            },
+        )]);
+        let near = |value: Option<(f64, &str, i64)>, want: f64, label: &str| {
+            let (cost, basis, cycles) = value.expect("cost");
+            assert_eq!((basis, cycles), (label, 4));
+            assert!((cost - want).abs() < 1e-9, "{cost}");
+        };
+        // A $0.50 task at 10 pp per USD is 5% of the week: 5% × $200 × 7/30.44.
+        let both = calibrations(&[("5h", 18_000, 40.0), ("7d", WEEK_S, 10.0)]);
+        near(
+            subscription_cost(&record, Some(0.5), &both, &plans),
+            5.0 / 100.0 * 200.0 * 7.0 / 30.44,
+            "7d",
+        );
+        // A longer calibrated window wins over the weekly one.
+        let longer = calibrations(&[("7d", WEEK_S, 10.0), ("2592000s", 2_592_000, 1.0)]);
+        near(
+            subscription_cost(&record, Some(0.5), &longer, &plans),
+            0.5 / 100.0 * 200.0 * 30.0 / 30.44,
+            "2592000s",
+        );
+        // A 5-hour estimate alone is skipped.
+        assert!(
+            subscription_cost(
+                &record,
+                Some(0.5),
+                &calibrations(&[("5h", 18_000, 40.0)]),
+                &plans
+            )
+            .is_none()
+        );
+        // No plan, no calibration, no price.
+        assert!(subscription_cost(&record, Some(0.5), &both, &BTreeMap::new()).is_none());
+        assert!(subscription_cost(&record, Some(0.5), &calibrations(&[]), &plans).is_none());
+        assert!(subscription_cost(&record, None, &both, &plans).is_none());
+        record.quota_keys = vec!["other::primary".into()];
+        assert!(subscription_cost(&record, Some(0.5), &both, &plans).is_none());
     }
 
     /// k is the median of the newest eight well-covered cycles, at least three, with MAD/median.

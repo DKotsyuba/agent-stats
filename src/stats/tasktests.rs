@@ -510,6 +510,7 @@ fn quota_calibration_pipeline() {
                 reset_ns: reset,
                 observed_ns: first + at * 300 * SECOND,
                 owner_reserve: true,
+                plan: None,
             });
         }
         let mut task = record(

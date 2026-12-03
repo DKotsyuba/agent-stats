@@ -141,6 +141,10 @@ struct Acc {
     shares: Vec<f64>,
     /// Per period label: each estimated task's value and its contributing key's calibration.
     quota: BTreeMap<String, Vec<(f64, String, Calibration)>>,
+    /// Each priced task's subscription cost, with its window label and calibration cycles.
+    subscription: Vec<(f64, String, i64)>,
+    /// Records with a quota key on an account that has a plan.
+    plan_priced: u64,
 }
 
 impl Acc {
@@ -201,7 +205,6 @@ impl Acc {
                     "p50": if exact { task::exact(values, 0.5) } else { None }}),
             );
         }
-        self.shares.sort_by(f64::total_cmp);
         let (share_n, batched, turns) = fold.share;
         work.insert(
             "batched_turn_share".into(),
@@ -239,13 +242,57 @@ impl Acc {
             .into_iter()
             .map(|(label, estimates)| (label, quota_group(estimates)))
             .collect();
-        json!({
+        let subscription = &mut self.subscription;
+        subscription.sort_by(|left, right| left.0.total_cmp(&right.0));
+        // Subscription figures need per-task estimates, so they exist for windows of at most 30 days.
+        let priced = exact && !subscription.is_empty();
+        let mut windows: BTreeSet<&str> = subscription
+            .iter()
+            .map(|(_, label, _)| label.as_str())
+            .collect();
+        let (window, period_seconds) = match (windows.len(), windows.pop_first()) {
+            (1, Some(only)) => (only, window_seconds(only)),
+            _ => ("mixed", None),
+        };
+        let mut group = json!({
             "count": fold.count, "status": status, "finish_status": finish,
             "success_rate": (denominator > 0).then(|| fold.status[0] as f64 / denominator as f64),
             "dist": dist, "priced": fold.priced, "cost_usd_total": fold.cost_total,
             "quota_pct": quota, "outcome": outcome, "work": work,
-        })
+        });
+        if priced {
+            group["subscription_cost_usd"] = subscription_group(subscription);
+            group["subscription_basis"] = json!({
+                "window": window, "period_seconds": period_seconds,
+                "cycles": subscription.iter().map(|(_, _, cycles)| *cycles).min()});
+        } else {
+            group["subscription_cost_usd"] = Value::Null;
+            group["subscription_basis"] = Value::Null;
+        }
+        group["plan_priced"] = json!(if exact { self.plan_priced } else { 0 });
+        group
     }
+}
+
+/// Seconds of a window label: `5h`, `7d` or `<n>s`.
+fn window_seconds(window: &str) -> Option<i64> {
+    match window {
+        "5h" => Some(18_000),
+        "7d" => Some(604_800),
+        other => other.strip_suffix('s')?.parse().ok(),
+    }
+}
+
+/// Summarize one group's subscription costs, sorted by cost.
+fn subscription_group(sorted: &[(f64, String, i64)]) -> Value {
+    let values: Vec<f64> = sorted.iter().map(|(cost, _, _)| *cost).collect();
+    let count = values.len();
+    json!({
+        "count": count,
+        "mean": (count > 0).then(|| values.iter().sum::<f64>() / count as f64),
+        "p10": task::exact(&values, 0.1), "p50": task::exact(&values, 0.5),
+        "p90": task::exact(&values, 0.9),
+    })
 }
 
 /// Summarize one label's estimates: exact distribution, basis and validation figures.
@@ -329,6 +376,7 @@ pub(super) fn stats(
     };
     let quota_start = now - span.min(RETENTION_NS);
     let calibrations = quota::calibrations(conn)?;
+    let plans = quota::plans(conn)?;
     let rows = load(conn, start)?;
     let mut groups: BTreeMap<Key, Acc> = BTreeMap::new();
     let inside = |time: i64| (start..=now).contains(&time);
@@ -342,6 +390,17 @@ pub(super) fn stats(
         let acc = group(&mut groups, group_by.key(&dims))?;
         acc.add(record, cost);
         if record.finished_ns() >= quota_start {
+            if record
+                .quota_keys
+                .iter()
+                .any(|key| plans.contains_key(quota::account(key)))
+            {
+                acc.plan_priced += 1;
+            }
+            if let Some(cost) = quota::subscription_cost(record, cost, &calibrations, &plans) {
+                let (usd, label, cycles) = cost;
+                acc.subscription.push((usd, label.to_owned(), cycles));
+            }
             for (label, keys) in &calibrations {
                 if let Some((value, key, calibration)) = quota::estimate_task(record, cost, keys) {
                     acc.quota.entry(label.clone()).or_default().push((
@@ -570,4 +629,70 @@ pub(super) fn list(
         .flatten()
         .map(|(finished, sequence, agent, ..)| format!("{finished}:{sequence}:{agent}"));
     Ok(json!({"tasks": tasks, "next_cursor": next}))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "Fixture assertions")]
+mod tests {
+    use super::*;
+
+    /// The subscription distribution and basis are exact; one window names itself, several are
+    /// `mixed`, and nothing is reported without a cost.
+    #[test]
+    fn subscription_distribution_and_basis() {
+        let costs = || {
+            vec![
+                (1.0, "7d".to_owned(), 6),
+                (3.0, "7d".to_owned(), 4),
+                (10.0, "7d".to_owned(), 5),
+            ]
+        };
+        let group = subscription_group(&costs());
+        // task::exact interpolates between the three values: p10 = 1.4, p90 = 8.6.
+        assert_eq!(group["count"], 3);
+        assert!((group["mean"].as_f64().unwrap() - 14.0 / 3.0).abs() < 1e-12);
+        assert!((group["p10"].as_f64().unwrap() - 1.4).abs() < 1e-9);
+        assert_eq!(group["p50"], 3.0);
+        assert!((group["p90"].as_f64().unwrap() - 8.6).abs() < 1e-9);
+        assert_eq!(
+            subscription_group(&[]),
+            json!({"count": 0, "mean": null, "p10": null, "p50": null, "p90": null})
+        );
+        assert_eq!(window_seconds("7d"), Some(604_800));
+        assert_eq!(window_seconds("2592000s"), Some(2_592_000));
+        assert_eq!(window_seconds("mixed"), None);
+        let acc = |plan_priced, exact| {
+            let mut acc = Acc {
+                plan_priced,
+                ..Acc::default()
+            };
+            acc.subscription = costs();
+            acc.finish(exact)
+        };
+        let group = acc(3, true);
+        assert_eq!(group["subscription_cost_usd"]["p50"], 3.0);
+        assert_eq!(
+            group["subscription_basis"],
+            json!({"window": "7d", "period_seconds": 604800, "cycles": 4})
+        );
+        assert_eq!(group["plan_priced"], 3);
+        let mixed = {
+            let mut acc = Acc {
+                plan_priced: 3,
+                ..Acc::default()
+            };
+            acc.subscription = costs();
+            acc.subscription[0].1 = "2592000s".into();
+            acc.finish(true)
+        };
+        assert_eq!(mixed["subscription_basis"]["window"], "mixed");
+        assert_eq!(mixed["subscription_basis"]["period_seconds"], Value::Null);
+        // No estimate, or a window beyond the stored records: null with no priced tasks.
+        let empty = Acc::default().finish(true);
+        assert_eq!(empty["subscription_cost_usd"], Value::Null);
+        assert_eq!(empty["subscription_basis"], Value::Null);
+        let folded = acc(3, false);
+        assert_eq!(folded["subscription_cost_usd"], Value::Null);
+        assert_eq!(folded["plan_priced"], 0);
+    }
 }

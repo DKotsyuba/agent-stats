@@ -11,7 +11,7 @@ pub const TEMPLATE: &str = include_str!("../../assets/mcp/tools/task_stats.txt.j
 
 /// Discovery contract for task statistics per model and optional dimension.
 pub fn definition() -> Value {
-    json!({"name":"task_stats", "description":"Compare delegated Run tasks per model: outcomes and score from orchestrator verdicts and rework, success rate, wall time, cost and estimated quota % per task.",
+    json!({"name":"task_stats", "description":"Compare delegated Run tasks per model: outcomes and score from orchestrator verdicts and rework, success rate, wall time, cost, estimated quota % per task and its subscription cost.",
         "inputSchema":{"type":"object","properties":{
             "window":{"enum":["24h","7d","30d","90d","365d"],"type":"string","default":"30d"},
             "group_by":{"enum":["model","model+tier","model+effort","provider+model","harness+model"],"type":"string","default":"model"},
@@ -81,7 +81,23 @@ mod unix {
         dist: Dists,
         priced: u64,
         quota_pct: BTreeMap<String, Quota>,
+        #[serde(default)]
+        subscription_cost_usd: Option<Subscription>,
+        #[serde(default)]
+        subscription_basis: Option<Basis>,
         outcome: Outcomes,
+    }
+
+    /// Estimated subscription cost per task, when tasks have a quota estimate and a plan.
+    #[derive(Deserialize)]
+    struct Subscription {
+        p50: Option<f64>,
+    }
+
+    /// The window a group's subscription cost is based on.
+    #[derive(Deserialize)]
+    struct Basis {
+        window: String,
     }
 
     /// Distributions shown in text.
@@ -180,24 +196,55 @@ mod unix {
 
     /// Render groups in the service's key order.
     fn render(templates: &Templates, data: Data) -> Result<String, &'static str> {
-        let rows =
-            data.groups
-                .into_iter()
-                .map(|group| {
-                    let mut key = group.key;
-                    let model = key.remove("model").flatten().unwrap_or_default();
-                    let label = match key.into_iter().next() {
-                        Some((name, value)) => {
-                            format!(
-                                "{model} ({})",
-                                value.unwrap_or_else(|| format!("no {name}"))
-                            )
-                        }
-                        None => model,
-                    };
-                    let wall = &group.dist.wall_s;
-                    let cost = &group.dist.cost_usd;
-                    Line {
+        let rows = data
+            .groups
+            .into_iter()
+            .map(|group| {
+                let mut key = group.key;
+                let model = key.remove("model").flatten().unwrap_or_default();
+                let label = match key.into_iter().next() {
+                    Some((name, value)) => {
+                        format!(
+                            "{model} ({})",
+                            value.unwrap_or_else(|| format!("no {name}"))
+                        )
+                    }
+                    None => model,
+                };
+                let wall = &group.dist.wall_s;
+                let cost = &group.dist.cost_usd;
+                let mut quota: Vec<String> = group
+                    .quota_pct
+                    .iter()
+                    .filter_map(|(label, quota)| {
+                        let p50 = quota.p50?;
+                        let error = quota
+                            .median_rel_error
+                            .map(|error| format!(", median error {:.0}%", error * 100.0))
+                            .unwrap_or_default();
+                        let bound = if quota.upper_bound {
+                            ", upper bound"
+                        } else {
+                            ""
+                        };
+                        Some(format!(
+                            "{label} ~{p50:.1}% median (estimate over {} tasks{error}{bound})",
+                            quota.tasks
+                        ))
+                    })
+                    .collect();
+                if let Some(cost) = group
+                    .subscription_cost_usd
+                    .as_ref()
+                    .and_then(|cost| cost.p50)
+                {
+                    let basis = group
+                        .subscription_basis
+                        .map(|basis| basis.window)
+                        .unwrap_or_default();
+                    quota.push(format!("subscription ${cost:.2} median ({basis} basis)"));
+                }
+                Line {
                     label,
                     count: group.count,
                     success: group
@@ -216,25 +263,10 @@ mod unix {
                         .p50
                         .map(|p50| format!("${p50:.2} median ({} priced)", group.priced)),
                     outcomes: outcomes(&group.outcome),
-                    quota: group
-                        .quota_pct
-                        .into_iter()
-                        .filter_map(|(label, quota)| {
-                            let p50 = quota.p50?;
-                            let error = quota
-                                .median_rel_error
-                                .map(|error| format!(", median error {:.0}%", error * 100.0))
-                                .unwrap_or_default();
-                            let bound = if quota.upper_bound { ", upper bound" } else { "" };
-                            Some(format!(
-                                "{label} ~{p50:.1}% median (estimate over {} tasks{error}{bound})",
-                                quota.tasks
-                            ))
-                        })
-                        .collect(),
+                    quota,
                 }
-                })
-                .collect();
+            })
+            .collect();
         templates.render(
             "task_stats",
             &View {
@@ -324,6 +356,8 @@ mod unix {
                           "cost_usd": dist(json!(0.1), json!(0.3), json!(0.9))},
                  "priced": 39,
                  "quota_pct": {"5h": {"tasks": 30, "p50": 1.2, "median_rel_error": 0.31, "upper_bound": false}},
+                 "subscription_cost_usd": {"count": 30, "p10": 0.1, "p50": 2.3, "p90": 9.1, "mean": 3.0},
+                 "subscription_basis": {"window": "7d", "period_seconds": 604800, "cycles": 6}, "plan_priced": 41,
                  "outcome": outcome},
                 {"key": {"model": "gpt-6", "tier": null}, "count": 1, "success_rate": null,
                  "dist": {"wall_s": empty.clone(), "cost_usd": empty}, "priced": 0, "quota_pct": {},
