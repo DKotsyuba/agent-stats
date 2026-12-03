@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Agent Stats price refresh
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1d
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

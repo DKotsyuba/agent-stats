@@ -16,6 +16,13 @@ service UID is not implicit. Add Run's UID there and to `allowed_uids`, because
 Run reads `status.task_record_versions` before it exports. The systemd unit
 creates the private state and socket directories.
 
+Prices can be refreshed automatically from the public OpenRouter price list:
+install `scripts/prices/openrouter-prices.py` as `/usr/local/libexec/agent-stats/openrouter-prices.py`
+(root-owned) and the `agent-stats-prices.service`/`.timer` units from `scripts/systemd`, enable the
+timer, and set `prices_file = "/var/lib/agent-stats-prices/prices.toml"`. The script maps record
+model ids to OpenRouter ids by vendor prefix, keeps the previous file on a failed fetch and reports
+unpriced models in the journal.
+
 Task cost uses the optional owner-maintained `/etc/agent-stats/prices.toml`
 (`prices_file`; format in [`examples/prices.toml`](../examples/prices.toml)). It
 is re-read within 10 s of a change; an invalid file keeps the previous prices and
