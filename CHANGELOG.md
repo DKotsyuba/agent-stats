@@ -5,6 +5,16 @@
 ### Added
 
 - `scripts/prices/openrouter-prices.py` with a daily `agent-stats-prices` timer: refreshes `prices.toml` from the public OpenRouter price list (record model ids mapped by vendor prefix; a failed fetch keeps the previous file).
+- Subscription cost (`task_stats`): when Agent Quota 0.5.0 carries an owner-entered `plan`
+  (`price_usd`, `period`) on an account of `pace_snapshot`, the poll stores the latest plan per
+  account in `quota_plans`. Each group adds `subscription_cost_usd` (`count`, `mean`, `p10`, `p50`,
+  `p90`), `subscription_basis` (`window`, `period_seconds`, `cycles`) and `plan_priced`: the task's
+  estimated quota share of its longest calibrated window of at least a week, priced as that share
+  of the plan (`7/30.44` of a monthly plan for a 7-day window). They are null without a plan, a
+  calibration or prices, and beyond the 30-day stored records.
+- `quota_calibration` adds per key `plan_price_usd`, `plan_period`, `api_value_per_subscription_usd`
+  and `api_value_cycles` (API dollars of the well-covered finished cycles per consumed quota
+  fraction, divided by the window's plan price) and a `plans` list.
 
 ## 0.5.0
 

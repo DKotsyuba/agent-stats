@@ -188,7 +188,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Compare delegated Run tasks per model: outcomes and score from orchestrator verdicts and rework, success rate, wall time, cost and estimated quota % per task.",
+    "description": "Compare delegated Run tasks per model: outcomes and score from orchestrator verdicts and rework, success rate, wall time, cost, estimated quota % per task and its subscription cost.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

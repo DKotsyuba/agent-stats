@@ -867,6 +867,9 @@ exactly once, either as a row or in an aggregate.
       "model_calls":{}, "tool_calls":{}, "cost_usd":{}
     },
     "priced":39, "cost_usd_total":12.31,
+    "plan_priced":41,
+    "subscription_cost_usd":{"count":30,"mean":3.0,"p10":0.1,"p50":2.3,"p90":9.1},
+    "subscription_basis":{"window":"7d","period_seconds":604800,"cycles":6},
     "quota_pct":{"5h":{"tasks":30,"mean":1.9,"p10":0.4,"p50":1.2,"p90":4.8,"basis":"model_calls",
                        "cycles_min":6,"validation_n":11,"median_rel_error":0.31,"upper_bound":false}},
     "outcome":{"units":33,"rated":21,"accepted_first_pass":12,"accepted_after_rework":2,"reworked":3,
@@ -893,6 +896,16 @@ Group fields:
   - `cost_usd` is computed by §10. `cost_usd_total` is the sum over priced
     records.
   - Null values are excluded, so each distribution has its own `count`.
+- **`plan_priced`** counts records with a quota key on an account that has a plan
+  (§13.3); 0 for windows longer than 30 days.
+- **`subscription_cost_usd`** is `{count, mean, p10, p50, p90}` of the estimated
+  subscription cost per task (§13.3), exact over stored records. It is null when no
+  task of the group has a cost: no plan, no calibration, no prices, or a window
+  longer than 30 days.
+- **`subscription_basis`** is `{window, period_seconds, cycles}`: the window label
+  the costs are based on and the smallest `cycles` over the contributing keys.
+  `window` is `mixed` and `period_seconds` null when tasks of the group used
+  different windows. Null exactly when `subscription_cost_usd` is.
 - **`quota_pct`** is keyed by period label (§13.2). A label is present only
   when at least one task in the group has an estimate. It always uses records
   from the last min(W, 30 d).
@@ -954,7 +967,14 @@ This op returns `{"keys":[…]}`. Each entry has:
 - `driver` (`usd` or `model_calls`), `k` (pp per USD or per model call),
   `cycles`, `k_cv`;
 - `validation_n`, `median_rel_error`, `p90_rel_error`;
-- `upper_bound`, `last_reset_unix_ns`.
+- `upper_bound`, `last_reset_unix_ns`;
+- `plan_price_usd` and `plan_period`: the owner-entered plan of the key's account,
+  null without one (§13.3);
+- `api_value_per_subscription_usd` and `api_value_cycles` (§13.3): null without a
+  plan or without a well-covered cycle with a priced USD driver.
+
+The response also has `plans`: `{account, price_usd, period, set_at_unix_s}` for each
+account with a stored plan.
 
 ## 13. Retention, folding and quota estimates
 
@@ -1085,6 +1105,41 @@ This op returns `{"keys":[…]}`. Each entry has:
   **[5.5]** confirm where Quota exposes `owner_reserve`.
 - Hub labels `quota_pct` as an estimate and shows `median_rel_error` next to
   it.
+
+### 13.3 Subscription cost and value (0.5.1)
+
+The API list price is not what a subscription costs: the owner pays a plan price and
+gets a quota allowance. Agent Quota 0.5.0 carries an optional owner-entered `plan` on
+each account of `pace_snapshot` (`{price_usd, period, set_at, …}`; absent or null
+means no plan).
+
+**Plans** (`quota_plans`).
+
+- Each poll stores the latest plan per account: `price_usd`, `period` (`month` or
+  `year`), `set_at_ns`. A missing plan is tolerated and changes nothing.
+- `window_price` of a window = `price_usd × period_seconds / period_seconds_of_plan`,
+  with 30.44 days for `month` and 365.25 days for `year`.
+
+**Cost per task.**
+
+- Take the task's `quota_pct` estimate (§13.2) on its longest calibrated window of at
+  least a week. A 5-hour estimate is never used alone: with only `5h` calibrated the
+  task has no cost. A 30-day window is priced at `30/30.44` of a monthly plan.
+- `subscription_cost_usd(task)` = `quota_pct / 100 × window_price(window)`. A 7-day
+  window costs `7/30.44` of a monthly plan, a 30-day window `30/30.44`.
+- The plan is the one of the account of the key that gave the estimate; without a plan
+  the task has no cost.
+- Reported per group as `subscription_cost_usd`, `subscription_basis` and
+  `plan_priced` (§12.1). Like `quota_pct`, it is an estimate that inherits the
+  calibration error and is not folded.
+
+**Value per account.**
+
+- For each `(quota_key, period_label)` with a plan: over the well-covered finished
+  cycles with a USD driver, `api_value_per_subscription_usd` = (Σ `D_usd` ÷ Σ
+  `consumed_pp / 100`) ÷ `window_price`. It is how many dollars of API list value one
+  dollar of subscription buys on that window; `api_value_cycles` counts the cycles.
+- It is null without a plan or without such a cycle.
 
 ## 14. Versioning and compatibility
 

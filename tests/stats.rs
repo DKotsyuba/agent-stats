@@ -1032,7 +1032,10 @@ fn task_records_through_socket() {
     let list = service.cli(&["task-list", "--limit", "1"]);
     assert_eq!(list["tasks"][0]["unit"]["outcome"], "accepted_after_rework");
     assert!(list["next_cursor"].is_string());
-    assert_eq!(service.cli(&["quota-calibration"]), json!({"keys": []}));
+    assert_eq!(
+        service.cli(&["quota-calibration"]),
+        json!({"keys": [], "plans": []})
+    );
 }
 
 /// Without a listing, even the service user may not write task records; other peers keep the
