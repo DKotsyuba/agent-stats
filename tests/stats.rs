@@ -122,6 +122,20 @@ impl Service {
         serde_json::from_str(&response).expect("socket JSON")
     }
 
+    /// Send one raw request frame, newline added, and return the parsed reply envelope.
+    fn raw_text(&self, request: &str) -> Value {
+        let mut stream = UnixStream::connect(&self.socket).expect("socket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .expect("socket timeout");
+        // The service may answer an oversize frame and close before reading all of it, so a
+        // reset after the reply is not an error here.
+        let _ = writeln!(stream, "{request}");
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response);
+        serde_json::from_slice(&response).expect("socket JSON")
+    }
+
     /// Exercise the same Unix socket CLI entry point the user runs.
     fn cli(&self, args: &[&str]) -> Value {
         let output = Command::new(env!("CARGO_BIN_EXE_agent-stats"))
@@ -866,8 +880,178 @@ async fn rating_tools_through_mcp() {
             text,
             "claude-haiku-5-5 (anthropic): too few samples, 1 call · accepted 2/2 (first try 1)\n"
         );
+        // Task tools answer with their empty texts and safe argument errors.
+        let (error, text, structured) = call("task_stats", json!({"group_by": "model+tier"})).await;
+        assert_eq!(error, Some(false));
+        assert_eq!(text, "Tasks over 30d (exact percentiles):\nNo matching task records.\n");
+        assert_eq!(structured.expect("structured")["data"]["outcome_rules"], 1);
+        let (error, text, _) = call("task_stats", json!({"tier": "X"})).await;
+        assert_eq!(error, Some(true));
+        assert!(text.starts_with("ERROR invalid_tier"), "{text}");
+        let (error, text, _) = call("task_list", json!({"limit": 5})).await;
+        assert_eq!(error, Some(false));
+        assert_eq!(text, "No task records.\n");
+        let (error, text, _) = call("task_list", json!({"limit": 50})).await;
+        assert_eq!(error, Some(true));
+        assert!(text.starts_with("ERROR invalid_limit"), "{text}");
         client.cancel().await.expect("stop MCP");
     })
     .await
     .expect("MCP deadline");
+}
+
+/// The task record fixture, finished an hour ago with a verdict at its finish time.
+fn task_record(agent: &str, sequence: u64) -> Value {
+    let mut record: Value =
+        serde_json::from_str(include_str!("fixtures/task-record.json")).expect("fixture");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("wall clock")
+        .as_nanos() as i64;
+    let finished = now - 3_600_000_000_000;
+    record["agent_id"] = json!(agent);
+    record["sequence"] = json!(sequence);
+    record["finished_unix_ns"] = json!(finished.to_string());
+    record["started_unix_ns"] = json!((finished - 1_800_000_000_000).to_string());
+    record["verdict_unix_ns"] = json!(finished.to_string());
+    record
+}
+
+/// `record_task` from a listed writer: every result, validation codes, a frame above 4096 bytes,
+/// derived ratings, prices, status, and the task reads through the CLI.
+#[test]
+fn task_records_through_socket() {
+    let uid = rustix::process::geteuid().as_raw();
+    let prices = tempfile::NamedTempFile::new().expect("prices file");
+    fs::write(
+        prices.path(),
+        "version = 1\n[[model]]\nmodel = \"glm-5.4\"\nprovider = \"zai\"\ninput = 1.0\noutput = 2.0\ncache_read = 0.1\ncache_write = 1.0\n",
+    )
+    .expect("write prices");
+    let service = Service::start_with(
+        4096,
+        2,
+        &format!(
+            "task_writer_uids = [{uid}]\nprices_file = {:?}",
+            prices.path()
+        ),
+    );
+    let write =
+        |record: &Value| service.raw(&json!({"version": 1, "op": "record_task", "record": record}));
+    let record = task_record("ag-it", 2);
+    let inserted = write(&record);
+    assert_eq!(
+        inserted,
+        json!({"version": 1, "ok": true, "data": {"agent_id": "ag-it", "sequence": 2,
+            "revision": 3, "result": "inserted", "stored_revision": 3}})
+    );
+    // A frame of 10 KiB, allowed only for task writers, replays the same record.
+    let padded = format!(
+        "{{\"version\":1,\"op\":\"record_task\",{}\"record\":{record}}}",
+        " ".repeat(10 * 1024)
+    );
+    assert_eq!(service.raw_text(&padded)["data"]["result"], "unchanged");
+    let mut stale = record.clone();
+    stale["revision"] = json!(2);
+    assert_eq!(write(&stale)["data"]["result"], "stale");
+    let mut conflict = record.clone();
+    conflict["attempts"] = json!(5);
+    assert_eq!(write(&conflict)["error"], "revision_conflict");
+    let mut old = task_record("ag-old", 1);
+    old["resume_reason"] = Value::Null;
+    old["finished_unix_ns"] = json!("1000000000000000000");
+    old["started_unix_ns"] = json!("999999000000000000");
+    old["verdict_unix_ns"] = json!("1000000000000000000");
+    assert_eq!(
+        write(&old)["data"],
+        json!({"agent_id": "ag-old", "sequence": 1, "revision": 3, "result": "expired",
+            "stored_revision": null})
+    );
+    let mut errors = Vec::new();
+    for edit in [
+        (|r: &mut Value| r["record_version"] = json!(2)) as fn(&mut Value),
+        |r| r["unknown"] = json!(1),
+        |r| r["finished_unix_ns"] = json!("9000000000000000000"),
+        |r| r["resume_reason"] = Value::Null,
+    ] {
+        let mut bad = record.clone();
+        edit(&mut bad);
+        errors.push(write(&bad)["error"].clone());
+    }
+    assert_eq!(
+        errors,
+        [
+            "unsupported_record_version",
+            "invalid_record",
+            "invalid_time",
+            "invalid_consistency"
+        ]
+    );
+    assert_eq!(
+        service.raw(&json!({"version": 1, "op": "record_task"}))["error"],
+        "invalid_request"
+    );
+    let status = service.cli(&["status"]);
+    assert_eq!(status["task_record_versions"], json!([1]));
+    assert_eq!(status["prices_loaded"], true);
+    assert_eq!(status["prices_entries"], 1);
+    let counters = &status["counters"];
+    assert_eq!(counters["tasks_inserted"], 1);
+    assert_eq!(counters["tasks_unchanged"], 1);
+    assert_eq!(counters["tasks_stale"], 1);
+    assert_eq!(counters["tasks_expired"], 1);
+    assert_eq!(counters["tasks_invalid"], 4);
+    // The rework accepted by Run has no stored start record yet, so no derived rating exists.
+    assert!(
+        service.cli(&["ratings"])["ratings"]
+            .as_array()
+            .expect("ratings")
+            .is_empty()
+    );
+    let mut start = task_record("ag-it", 1);
+    start["resume_reason"] = Value::Null;
+    start["verdict"] = Value::Null;
+    start["verdict_reason"] = Value::Null;
+    start["verdict_unix_ns"] = Value::Null;
+    start["next_resume_reason"] = json!("rework");
+    start["next_resume_unix_ns"] = start["finished_unix_ns"].clone();
+    assert_eq!(write(&start)["data"]["result"], "inserted");
+    let ratings = service.cli(&["ratings"]);
+    assert_eq!(ratings["ratings"][0]["verdict"], "accepted_after_fixes");
+    assert_eq!(ratings["ratings"][0]["rounds"], 1);
+    assert_eq!(ratings["ratings"][0]["source"], "run");
+
+    let stats = service.cli(&["task-stats", "--window", "7d", "--group-by", "model+tier"]);
+    let group = &stats["groups"][0];
+    assert_eq!(group["key"], json!({"model": "glm-5.4", "tier": "C"}));
+    assert_eq!(group["count"], 2);
+    assert_eq!(group["outcome"]["accepted_after_rework"], 1);
+    assert_eq!(group["priced"], 2);
+    // 41,000 × 1 + 38,000 × 2 + 2,900,000 × 0.1 + 160,000 × 1 per million tokens.
+    assert_eq!(group["dist"]["cost_usd"]["p50"], 0.567);
+    let list = service.cli(&["task-list", "--limit", "1"]);
+    assert_eq!(list["tasks"][0]["unit"]["outcome"], "accepted_after_rework");
+    assert!(list["next_cursor"].is_string());
+    assert_eq!(service.cli(&["quota-calibration"]), json!({"keys": []}));
+}
+
+/// Without a listing, even the service user may not write task records; other peers keep the
+/// 4096-byte frame.
+#[test]
+fn task_writes_need_listing() {
+    let service = Service::start();
+    let record = task_record("ag-it", 2);
+    assert_eq!(
+        service.raw(&json!({"version": 1, "op": "record_task", "record": record})),
+        json!({"version": 1, "ok": false, "error": "not_permitted"})
+    );
+    let padded = format!(
+        "{{\"version\":1,\"op\":\"record_task\",{}\"record\":{record}}}",
+        " ".repeat(5000)
+    );
+    assert_eq!(service.raw_text(&padded)["error"], "invalid_request");
+    assert_eq!(
+        service.cli(&["status"])["counters"]["denied_task_writes"],
+        1
+    );
 }

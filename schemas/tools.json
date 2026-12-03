@@ -158,7 +158,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "List recent result ratings recorded with rate_result, newest first, up to 90 days.",
+    "description": "List recent result ratings recorded with rate_result, newest first, up to 30 days.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -180,5 +180,89 @@
       "type": "object"
     },
     "name": "ratings"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Compare delegated Run tasks per model: outcomes and score from orchestrator verdicts and rework, success rate, wall time, cost and estimated quota % per task.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "group_by": {
+          "default": "model",
+          "enum": [
+            "model",
+            "model+tier",
+            "model+effort",
+            "provider+model",
+            "harness+model"
+          ],
+          "type": "string"
+        },
+        "model": {
+          "description": "Exact model identifier",
+          "type": "string"
+        },
+        "tier": {
+          "description": "Task tier letter S–F, or none for untiered tasks",
+          "type": "string"
+        },
+        "window": {
+          "default": "30d",
+          "enum": [
+            "24h",
+            "7d",
+            "30d",
+            "90d",
+            "365d"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "task_stats"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List recent delegated Run task records, newest first, up to 30 days, with their unit outcome and cost.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "agent_id": {
+          "description": "Exact Run agent id",
+          "type": "string"
+        },
+        "cursor": {
+          "description": "next_cursor from the previous page",
+          "type": "string"
+        },
+        "limit": {
+          "default": 10,
+          "maximum": 20,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "model": {
+          "description": "Exact model identifier",
+          "type": "string"
+        },
+        "tier": {
+          "description": "Task tier letter S–F, or none for untiered tasks",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "task_list"
   }
 ]

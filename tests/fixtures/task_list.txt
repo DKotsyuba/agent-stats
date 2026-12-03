@@ -1,0 +1,4 @@
+ag-20261203-105322-cdd7329fb6 #2: succeeded/done · glm-5.4 (C) · 30.0 min · 41k in/38k out · $0.07 · unit #1 accepted_after_rework (score 0.5) · 2026-12-03 15:46Z
+ag-2 #1: failed (max_turns) · gpt-6 · unit #1 pending · 2026-12-03 12:13Z
+ag-3 #4: lost · gpt-6 · 0.1 min · 900 in/10 out · no unit · 2026-12-03 09:26Z
+More: call task_list again with cursor "1796290000000000000:4:ag-3".

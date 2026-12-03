@@ -239,10 +239,15 @@ impl Dist {
         self.count
     }
 
+    /// Exact sum of the observations.
+    pub(super) fn sum(&self) -> f64 {
+        self.sum
+    }
+
     /// Quantiles at rank `(n−1)p` with linear interpolation between neighbouring ranks, like the
     /// exact method over sorted values. Ranks 0 and n−1 use the exact extremes; other ranks use
     /// bucket representatives clamped to them, so each result is within `ALPHA` relative.
-    fn quantiles(&self, probabilities: &[f64]) -> Vec<f64> {
+    pub(super) fn quantiles(&self, probabilities: &[f64]) -> Vec<f64> {
         let last = self.count - 1;
         let mut ranks: Vec<u64> = probabilities
             .iter()

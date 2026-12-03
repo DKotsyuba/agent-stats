@@ -4,8 +4,11 @@ Agent Stats records per-model Claude Code and Codex performance via authenticate
 loopback OTLP/HTTP. It keeps 30 days of raw samples and hourly rollups and 400 days
 of daily rollups in private SQLite, and serves speed and time-to-first-token
 aggregates over a peer-UID-authorized Unix socket.
-Orchestrators can also rate delegated results; ratings are kept 90 days and
-`model_stats` reports acceptance rates beside speed.
+Orchestrators can also rate delegated results; ratings are kept 30 days in full
+and as daily aggregates for 400 days, and `model_stats` reports acceptance rates
+beside speed. Agent Run pushes one task record per delegated execution; Stats
+derives task units, outcomes, cost and an estimated quota % per task from them
+([task records v1](docs/task-records.md)).
 Speed aggregates that include estimated Codex durations carry the
 `speed_estimated` flag.
 
@@ -18,6 +21,9 @@ agent-stats stats --window 7d --group-by provider+model
 agent-stats series --model claude-haiku-5-5 --bucket hour --window 24h
 agent-stats rate --agent-id RUN_ID --model claude-sonnet-5-5 --tier C --verdict accepted
 agent-stats ratings --model claude-sonnet-5-5 --limit 20
+agent-stats task-stats --window 30d --group-by model+tier
+agent-stats task-list --model glm-5.4 --limit 20
+agent-stats quota-calibration
 ```
 
 The read commands default to `/run/agent-stats/read.sock` and accept `--socket`.
@@ -30,6 +36,8 @@ MCP endpoint runs as `agent-stats mcp` and reads the same private socket.
 | [`model_stats`](docs/tools/model_stats.md) | Read | Compare rolling model speed, TTFT, call counts and acceptance ratings. |
 | [`rate_result`](docs/tools/rate_result.md) | Write | Rate a delegated result; a later rating of the same Run id replaces the earlier one. |
 | [`ratings`](docs/tools/ratings.md) | Read | List recent ratings, newest first, one bounded page at a time. |
+| [`task_stats`](docs/tools/task_stats.md) | Read | Compare delegated task outcomes, success, time, cost and estimated quota % per model. |
+| [`task_list`](docs/tools/task_list.md) | Read | List recent Run task records with their unit outcome, newest first. |
 | `get_status` | Read | Report frontend identity and release qualification. |
 
 ## Enable Codex
@@ -94,7 +102,7 @@ cargo xtask package verify dist/agent-stats-0.1.0-aarch64-apple-darwin
 The bundle executable accepts `self-install --bundle PATH --home ABS_PATH --bin-dir ABS_PATH`.
 Create the bin directory explicitly. Installation preserves immutable versions, never restarts
 services and does not edit MCP host configuration. `releases use VERSION` verifies and selects
-a retained compatible version. Binary rollback preserves the service database and credentials. The installer preserves user data. The service expires raw samples and hourly rollups after 30 days, daily rollups after 400 days and ratings after 90 days. Rollups are built from the raw samples when 0.4.0 first starts; a later downgrade and re-upgrade needs the `meta` row `rollup_definition` deleted so they are rebuilt.
+a retained compatible version. Binary rollback preserves the service database and credentials. The installer preserves user data. The service expires raw samples and hourly rollups after 30 days, daily rollups after 400 days. Task records and ratings are folded into daily aggregates after 30 days, which are kept 400 days; quota polls are kept 30 days and quota cycles 400 days. Rollups are built from the raw samples when 0.4.0 first starts; a later downgrade and re-upgrade needs the `meta` row `rollup_definition` deleted so they are rebuilt.
 
 CI restores Cargo dependency builds and a versioned cargo-deny tool cache. Successful
 main check jobs warm the check cache; an independent main-only package job warms

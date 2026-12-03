@@ -9,6 +9,15 @@ allowed_uids = []
 # Optional. When set, exactly these UIDs may write result ratings (the service UID is not implicit);
 # when absent, anyone who may read may also rate.
 # rating_uids = []
+# Exactly these UIDs may push Run task records with `record_task` (frame limit 64 KiB for them).
+# Empty disables the op; the service UID is not implicit. Run also reads `status`, so list its
+# UID in allowed_uids as well.
+task_writer_uids = []
+# Optional owner-maintained API list prices for task cost (see examples/prices.toml).
+# prices_file = "/etc/agent-stats/prices.toml"
+# Optional: poll Agent Quota `pace_snapshot` every 5 minutes for quota % per task estimates.
+# quota_socket = "/run/agent-quota/quota.sock"
+# quota_server_uid = 999
 
 max_body_bytes = 524288
 max_records = 512

@@ -10,7 +10,23 @@ For a Hub running under a different UID, give its process the supplemental
 [`examples/agent-stats.toml`](../examples/agent-stats.toml). The service UID
 can always read. Ratings follow the same list unless `rating_uids` is set; it
 then names exactly the UIDs that may write ratings (include the service UID if it
-should). The systemd unit creates the private state and socket directories.
+should). `task_writer_uids` names exactly the UIDs that may push Run task records
+with `record_task`; it is empty by default, which disables the op, and the
+service UID is not implicit. Add Run's UID there and to `allowed_uids`, because
+Run reads `status.task_record_versions` before it exports. The systemd unit
+creates the private state and socket directories.
+
+Task cost uses the optional owner-maintained `/etc/agent-stats/prices.toml`
+(`prices_file`; format in [`examples/prices.toml`](../examples/prices.toml)). It
+is re-read within 10 s of a change; an invalid file keeps the previous prices and
+increments `prices_invalid`. Quota % per task estimates need `quota_socket`
+(for example `/run/agent-quota/quota.sock`) and `quota_server_uid`, the Agent
+Quota service UID (999 on the reference host; it defaults to the Stats service
+UID). The Stats service user then needs access to that socket: on the
+reference host the socket and its directory belong to group `agent-run`, so add
+`SupplementaryGroups=agent-run` in a drop-in for `agent-stats.service`. Without
+`quota_socket` nothing is polled; poll failures only increment
+`quota_poll_failures`.
 
 Create `/etc/agent-stats` as a root-owned directory with group
 `agent-stats-read` and mode 0750. Install the example there as
