@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+## 0.5.0
+
+### Added
+
+- Task records v1 ([contract](docs/task-records.md), [schema](schemas/task-record.v1.json)):
+  the socket write `record_task` stores one Agent Run record per terminal execution. Exactly the
+  UIDs in the new `task_writer_uids` setting may call it (empty by default, which disables it)
+  and only they get a 64 KiB request frame. Records are validated strictly before queueing
+  (`unsupported_record_version`, `invalid_record`, `invalid_time`, `invalid_consistency`) and
+  upserted by `(agent_id, sequence)`: `inserted`, `updated`, `unchanged`, `stale`, `expired` or
+  `revision_conflict`. `status` reports `task_record_versions: [1]`.
+- `task_stats` and `task_list` (socket ops, CLI `task-stats` and `task-list`, MCP tools): task
+  units and outcomes (outcome rules 1; `implicit_ok` apart from accepted, an `unknown` resume
+  never a failure), success rate, time, token, call and cost distributions, work metrics and
+  estimated quota % per task. Windows up to 30 days report exact percentiles; `90d` and `365d`
+  add daily aggregates and report `log_buckets_1pct`.
+- Task records are kept 30 days, then folded into `task_day` aggregates kept 400 days.
+- Ratings derived from explicit Run verdicts (`source = run`) for the agent's latest unit with a
+  current verdict; they never replace a `rate_result` rating (`source = explicit`).
+- Optional owner-maintained `prices_file` (default `/etc/agent-stats/prices.toml`) for read-time
+  cost with `priced` counts; `status` reports `prices_loaded` and `prices_entries`.
+- Optional quota calibration: with `quota_socket` (and `quota_server_uid`) the service polls Agent
+  Quota `pace_snapshot` every 5 minutes, finalizes reset cycles, calibrates k per quota key and
+  period with the lower-dispersion driver (USD or model calls) and validates it leave-one-out.
+  `quota_calibration` (socket op, CLI `quota-calibration`) reports it.
+- Status counters add `tasks_inserted`, `tasks_updated`, `tasks_unchanged`, `tasks_stale`,
+  `tasks_expired`, `tasks_invalid`, `denied_task_writes`, `tasks_folded`, `ratings_folded`,
+  `prices_invalid`, `quota_polls`, `quota_poll_failures` and `quota_cycles_finalized`.
+
+### Changed
+
+- Ratings are kept in full for 30 days (was 90) and then folded into `rating_day` daily
+  aggregates kept 400 days; `model_stats` adds them for `90d` and `365d`. On upgrade, existing
+  ratings older than 30 days are folded by the expiry pass. `ratings` rows carry `source`, added
+  to existing rows as `explicit` by an in-place migration.
+
 ## 0.4.0
 
 ### Added

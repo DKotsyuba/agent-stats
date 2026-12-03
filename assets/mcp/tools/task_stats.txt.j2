@@ -1,0 +1,6 @@
+Tasks over {{ window }} ({{ method }} percentiles):
+{% for row in rows %}
+{{ row.label }}: {{ row.count }} task{% if row.count != 1 %}s{% endif %}{% if row.success %} · success {{ row.success }}{% endif %}{% if row.wall %} · wall {{ row.wall }}{% endif %}{% if row.cost %} · cost {{ row.cost }}{% endif %} · {{ row.outcomes }}{% for quota in row.quota %} · quota {{ quota }}{% endfor %}{{ "\n" -}}
+{% else %}
+No matching task records.
+{% endfor %}

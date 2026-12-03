@@ -1,10 +1,10 @@
 //! A single writer owns the database. Readers use bounded, independent snapshots.
 use super::{
-    Error, RATING_RETENTION_NS, RETENTION_NS, Rating, Reason, Tier,
+    Error, RETENTION_NS, Rating, Reason, Tier,
     codex::{Kind, Pairing},
     config,
     normalize::{Batch, Sample},
-    rollup,
+    prices, quota, rollup, taskstore,
 };
 use rusqlite::{Connection, OpenFlags, params};
 use std::{
@@ -63,6 +63,8 @@ pub(super) fn open(path: &Path) -> Result<Connection, Error> {
          CREATE INDEX IF NOT EXISTS ratings_updated ON ratings(updated_ns);",
     )?;
     rollup::create(&conn)?;
+    taskstore::create(&conn)?;
+    quota::create(&conn)?;
     migrate(&mut conn)?;
     // Bound retained data volume even when all samples are inside the retention window.
     let page_size: u32 = conn.pragma_query_value(None, "page_size", |row| row.get(0))?;
@@ -83,6 +85,18 @@ fn migrate(conn: &mut Connection) -> Result<(), Error> {
             "ALTER TABLE samples ADD COLUMN duration_source TEXT DEFAULT 'exact'
                 CHECK (duration_source IN ('exact', 'estimated'));
              ALTER TABLE samples ADD COLUMN reasoning_tokens INTEGER;",
+        )?;
+    }
+    // Ratings derived from Run task records are told apart from explicit `rate_result` ones.
+    let has_source: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('ratings') WHERE name = 'source')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_source {
+        tx.execute_batch(
+            "ALTER TABLE ratings ADD COLUMN source TEXT NOT NULL DEFAULT 'explicit'
+                CHECK (source IN ('explicit', 'run'));",
         )?;
     }
     tx.commit()?;
@@ -191,8 +205,8 @@ pub(super) fn insert(
     })
 }
 
-/// Record a rating, replacing any earlier one for the same Run id and keeping its first-rated time.
-/// Returns whether an earlier rating existed.
+/// Record an explicit rating, replacing any earlier one (explicit or derived) for the same Run id
+/// and keeping its first-rated time. Returns whether an earlier rating existed.
 pub(super) fn rate(conn: &mut Connection, rating: &Rating, now: i64) -> Result<bool, Error> {
     rating.validate()?;
     let tx = conn.transaction()?;
@@ -203,9 +217,9 @@ pub(super) fn rate(conn: &mut Connection, rating: &Rating, now: i64) -> Result<b
     )?;
     tx.execute(
         "INSERT INTO ratings (agent_id, model, provider, effort, tier, verdict, rounds, reason,
-             checks_passed, checks_failed, checks_not_run, note, created_ns, updated_ns)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
-         ON CONFLICT(agent_id) DO UPDATE SET
+             checks_passed, checks_failed, checks_not_run, note, created_ns, updated_ns, source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, 'explicit')
+         ON CONFLICT(agent_id) DO UPDATE SET source = 'explicit',
              model = excluded.model, provider = excluded.provider, effort = excluded.effort,
              tier = excluded.tier, verdict = excluded.verdict, rounds = excluded.rounds,
              reason = excluded.reason, checks_passed = excluded.checks_passed,
@@ -231,23 +245,50 @@ pub(super) fn rate(conn: &mut Connection, rating: &Rating, now: i64) -> Result<b
     Ok(replaced)
 }
 
-/// Expire at most 512 samples, 512 ratings and 512 rows per rollup table, preserving each exact
-/// inclusive retention boundary. Returns expired (samples + ratings, rollup rows).
-pub(super) fn expire(conn: &Connection, now: i64) -> Result<(usize, usize), Error> {
+/// Rows removed by one expiry pass.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Expired {
+    /// Raw samples deleted.
+    pub samples: usize,
+    /// Hourly and daily sample rollups deleted.
+    pub rollups: usize,
+    /// Task records and ratings folded, and aggregate days pruned.
+    pub folded: taskstore::Folded,
+    /// Quota polls and cycles deleted.
+    pub quota: usize,
+}
+
+#[cfg(test)]
+impl Expired {
+    /// Whether the pass found nothing to do.
+    pub(super) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Expire at most 512 samples and 512 rows per rollup table, fold at most 512 task records and
+/// 512 ratings into their daily aggregates, and expire quota history, preserving each exact
+/// inclusive retention boundary.
+pub(super) fn expire(
+    conn: &mut Connection,
+    now: i64,
+    prices: Option<&prices::Table>,
+) -> Result<Expired, Error> {
     let samples = conn.execute(
         "DELETE FROM samples WHERE rowid IN (
              SELECT rowid FROM samples WHERE time_ns < ? ORDER BY time_ns LIMIT 512
          )",
         [now - RETENTION_NS],
     )?;
-    let ratings = conn.execute(
-        "DELETE FROM ratings WHERE rowid IN (
-             SELECT rowid FROM ratings WHERE updated_ns < ? ORDER BY updated_ns LIMIT 512
-         )",
-        [now - RATING_RETENTION_NS],
-    )?;
     let rollups = rollup::expire(conn, now)?;
-    Ok((samples + ratings, rollups))
+    let folded = taskstore::expire(conn, now, prices)?;
+    let quota = quota::expire(conn, now)?;
+    Ok(Expired {
+        samples,
+        rollups,
+        folded,
+        quota,
+    })
 }
 
 /// Open an isolated read-only connection with a short bound on lock contention.
@@ -427,26 +468,60 @@ mod tests {
         ));
     }
 
-    /// Ratings keep a 90-day inclusive boundary on their last change time, independent of samples.
+    /// Ratings keep a 30-day inclusive boundary on their last change time; older ones fold into
+    /// `rating_day` per day, provider, model, tier, effort and source.
     #[test]
     fn rating_retention_boundary() {
         // SQLite NOFOLLOW rejects symlinked path components, as in some CI temp roots.
         let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().expect("temp root"))
             .expect("temp directory");
         let mut conn = open(&dir.path().join("db")).expect("database");
-        let now = RATING_RETENTION_NS + HOUR_NS;
-        let boundary = now - RATING_RETENTION_NS;
-        for (id, time) in [
-            ("old", boundary - 1),
-            ("edge", boundary),
-            ("new", boundary + 1),
+        let now = 40 * 24 * HOUR_NS;
+        let boundary = now - RETENTION_NS;
+        for (id, time, verdict, reason) in [
+            (
+                "old",
+                boundary - 1,
+                Verdict::Rejected,
+                Some(Reason::Incomplete),
+            ),
+            (
+                "older",
+                boundary - 2,
+                Verdict::Rejected,
+                Some(Reason::Incomplete),
+            ),
+            ("edge", boundary, Verdict::Accepted, None),
+            ("new", boundary + 1, Verdict::Accepted, None),
         ] {
-            let mut rating = rating(Verdict::Accepted, None);
+            let mut rating = rating(verdict, reason);
             rating.agent_id = id.into();
+            rating.rounds = (verdict == Verdict::Rejected).then_some(2);
             rate(&mut conn, &rating, time).expect("rate");
         }
-        // A 31-day-old sample is gone after the sample window but its rating is untouched.
-        assert_eq!(expire(&conn, now).expect("expire"), (1, 0));
+        let expired = expire(&mut conn, now, None).expect("expire");
+        assert_eq!(expired.folded.ratings, 2);
+        let day: (i64, i64, i64, i64, String, String) = conn
+            .query_row(
+                "SELECT accepted, accepted_after_fixes, rejected, rounds_sum, reasons, source
+                 FROM rating_day",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .expect("one folded day");
+        assert_eq!(
+            day,
+            (0, 0, 2, 4, "{\"incomplete\":2}".into(), "explicit".into())
+        );
         let left: Vec<String> = conn
             .prepare("SELECT agent_id FROM ratings ORDER BY updated_ns")
             .expect("query")
@@ -498,7 +573,8 @@ mod tests {
             (0, 3, 0)
         );
         // The hour before the boundary hour goes with its sample; the boundary hour stays.
-        assert_eq!(expire(&conn, now).expect("expire"), (1, 1));
+        let expired = expire(&mut conn, now, None).expect("expire");
+        assert_eq!((expired.samples, expired.rollups), (1, 1));
         let hours: Vec<i64> = conn
             .prepare("SELECT start_ns FROM rollup_hour ORDER BY start_ns")
             .expect("query")

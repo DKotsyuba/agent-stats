@@ -1,7 +1,8 @@
 //! Versioned read operations over rollups and recent raw samples, with bounded aggregates.
 use super::{
-    Counters, Error, HOUR_NS, RATING_RETENTION_NS, RETENTION_NS, histogram,
+    Counters, Error, HOUR_NS, RATING_RETENTION_NS, RETENTION_NS, histogram, prices, quota,
     rollup::{self, Agg, DAY_NS, Pending, Table},
+    task, taskread,
 };
 use clap::ValueEnum;
 use rusqlite::{Connection, params};
@@ -38,7 +39,7 @@ pub(crate) enum Window {
 
 impl Window {
     /// Convert the rolling window to nanoseconds.
-    fn nanos(self) -> i64 {
+    pub(super) fn nanos(self) -> i64 {
         match self {
             Self::Day => DAY_NS,
             Self::Week => 7 * DAY_NS,
@@ -117,7 +118,7 @@ pub(crate) enum Group {
 }
 
 /// Orchestrator task tier, from hardest (`S`) to easiest (`F`).
-#[derive(Clone, Copy, Deserialize, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum)]
 #[value(rename_all = "verbatim")]
 pub(crate) enum Tier {
     S,
@@ -166,7 +167,7 @@ impl Verdict {
 }
 
 /// Why a result needed fixes or was rejected.
-#[derive(Clone, Copy, Deserialize, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 #[value(rename_all = "snake_case")]
 pub(crate) enum Reason {
@@ -322,6 +323,34 @@ pub(crate) enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
+    /// Write: store one Run task record (docs/task-records.md §11).
+    RecordTask {
+        record: Value,
+    },
+    /// Read: task statistics per group (§12.1). Arguments are validated by the op.
+    TaskStats {
+        window: String,
+        group_by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<String>,
+    },
+    /// Read: newest-first page of stored task records (§12.2).
+    TaskList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<String>,
+    },
+    /// Read: quota calibration per key and period (§12.3).
+    QuotaCalibration,
 }
 
 #[cfg(test)]
@@ -408,6 +437,7 @@ mod tests {
                 },
                 now,
                 &Counters::default(),
+                None,
             )
             .expect("model_stats")
         };
@@ -648,7 +678,7 @@ mod tests {
 
     /// Run one read at `now`.
     fn run(conn: &Connection, operation: Operation, now: i64) -> Result<Value, Error> {
-        read(conn, operation, now, &Counters::default())
+        read(conn, operation, now, &Counters::default(), None)
     }
 
     /// Model stats for one window and grouping.
@@ -937,7 +967,10 @@ mod tests {
             .map(|(id, age)| sample(id as u64, now - age, "m", None))
             .collect();
         insert(&mut conn, batch);
-        while store::expire(&conn, now).expect("expire") != (0, 0) {}
+        while !store::expire(&mut conn, now, None)
+            .expect("expire")
+            .is_empty()
+        {}
         let raw: i64 = conn
             .query_row("SELECT count(*) FROM samples", [], |row| row.get(0))
             .expect("raw");
@@ -979,7 +1012,10 @@ mod tests {
         assert!(matches!(series(Bucket::Hour), Err(Error("invalid_bucket"))));
         // Daily rows expire once their whole day is more than 400 days old.
         let later = now + 401 * DAY_NS;
-        while store::expire(&conn, later).expect("expire") != (0, 0) {}
+        while !store::expire(&mut conn, later, None)
+            .expect("expire")
+            .is_empty()
+        {}
         let left: i64 = conn
             .query_row("SELECT count(*) FROM rollup_day", [], |row| row.get(0))
             .expect("days");
@@ -1050,6 +1086,23 @@ impl Ratings {
         }
     }
 
+    /// Count one folded `rating_day` row: verdict counts, rounds and reason counts.
+    fn push_day(&mut self, verdicts: [i64; 3], rounds: i64, reasons: &str) -> Result<(), Error> {
+        let count = |value: i64| u64::try_from(value).unwrap_or(0);
+        self.rated += count(verdicts[0] + verdicts[1] + verdicts[2]);
+        self.accepted += count(verdicts[0] + verdicts[1]);
+        self.first_time += count(verdicts[0]);
+        self.rounds += count(rounds);
+        let reasons: BTreeMap<String, i64> =
+            serde_json::from_str(reasons).map_err(|_| Error("database_failure"))?;
+        for (reason, times) in reasons {
+            if let Some(reason) = reason_label(&reason) {
+                *self.reasons.entry(reason).or_default() += count(times);
+            }
+        }
+        Ok(())
+    }
+
     /// Produce wire ratings with exact counts, rates over rated results and the most frequent reasons.
     fn finish(self) -> Value {
         let rated = self.rated as f64;
@@ -1106,6 +1159,7 @@ pub(super) fn read(
     operation: Operation,
     now: i64,
     counters: &Counters,
+    prices: Option<&prices::Table>,
 ) -> Result<Value, Error> {
     if matches!(operation, Operation::Status) {
         let last_sample_time_unix_ns: Option<i64> = conn.query_row(
@@ -1115,8 +1169,36 @@ pub(super) fn read(
         )?;
         return Ok(
             json!({"last_sample_time_unix_ns": last_sample_time_unix_ns.map(|time| time.to_string()),
-            "counters": counters.snapshot(), "service_version": env!("CARGO_PKG_VERSION")}),
+            "counters": counters.snapshot(), "service_version": env!("CARGO_PKG_VERSION"),
+            "task_record_versions": task::RECORD_VERSIONS, "prices_loaded": prices.is_some(),
+            "prices_entries": prices.map_or(0, prices::Table::len)}),
         );
+    }
+    match operation {
+        Operation::TaskStats {
+            window,
+            group_by,
+            model,
+            tier,
+        } => return taskread::stats(conn, &window, &group_by, model, tier, now, prices),
+        Operation::TaskList {
+            limit,
+            cursor,
+            model,
+            agent_id,
+            tier,
+        } => {
+            let query = taskread::ListQuery {
+                limit,
+                cursor,
+                model,
+                agent_id,
+                tier,
+            };
+            return taskread::list(conn, query, now, prices);
+        }
+        Operation::QuotaCalibration => return quota::report(conn),
+        _ => {}
     }
 
     if let Operation::Ratings {
@@ -1141,9 +1223,7 @@ pub(super) fn read(
             };
             (*window, Some(model.as_str()), Some(width))
         }
-        Operation::Status | Operation::RateResult(_) | Operation::Ratings { .. } => {
-            return Err(Error("invalid_request"));
-        }
+        _ => return Err(Error("invalid_request")),
     };
 
     if model.is_some_and(|model| !super::normalize::label(model)) {
@@ -1220,7 +1300,8 @@ pub(super) fn read(
     };
     Ok(match (&operation, accumulator) {
         (Operation::ModelStats { group_by, .. }, Accumulator::Groups(_, groups)) => {
-            let mut ratings = rate_groups(conn, *group_by, model, start, now)?;
+            let long = window.nanos() > RETENTION_NS;
+            let mut ratings = rate_groups(conn, *group_by, model, start, now, long)?;
             let mut keyed: Vec<_> = groups
                 .into_iter()
                 .map(|(key, metrics)| {
@@ -1306,7 +1387,8 @@ impl Accumulator {
     }
 }
 
-/// Aggregate ratings changed inside the window into the same group keys as the samples.
+/// Aggregate ratings changed inside the window into the same group keys as the samples, adding
+/// the folded `rating_day` days inside windows longer than rating retention.
 /// Ratings carry no harness, so `harness+model` groups report none.
 fn rate_groups(
     conn: &Connection,
@@ -1314,6 +1396,7 @@ fn rate_groups(
     model: Option<&str>,
     start: i64,
     now: i64,
+    long: bool,
 ) -> Result<BTreeMap<Key, Ratings>, Error> {
     let mut out: BTreeMap<Key, Ratings> = BTreeMap::new();
     if matches!(group_by, Group::HarnessModel) {
@@ -1352,6 +1435,44 @@ fn rate_groups(
             return Err(Error("query_too_large"));
         }
     }
+    if long {
+        let mut statement = conn.prepare(
+            "SELECT model, provider, effort, accepted, accepted_after_fixes, rejected, rounds_sum,
+                    reasons FROM rating_day
+             WHERE day_ns >= ?1 AND (?3 IS NULL OR model = ?3) LIMIT ?2",
+        )?;
+        let mut rows = statement.query(params![start, (MAX_ROWS + 1) as i64, model])?;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            if count > MAX_ROWS {
+                return Err(Error("query_too_large"));
+            }
+            let text = |at: usize| -> rusqlite::Result<Option<String>> {
+                row.get::<_, String>(at)
+                    .map(|value| (!value.is_empty()).then_some(value))
+            };
+            let key = Key {
+                model: row.get(0)?,
+                provider: match group_by {
+                    Group::ProviderModel => Some(text(1)?.unwrap_or_else(|| "unknown".into())),
+                    _ => None,
+                },
+                effort: match group_by {
+                    Group::ModelEffort => Some(text(2)?),
+                    _ => None,
+                },
+                harness: None,
+            };
+            out.entry(key).or_default().push_day(
+                [row.get(3)?, row.get(4)?, row.get(5)?],
+                row.get(6)?,
+                &row.get::<_, String>(7)?,
+            )?;
+            if out.len() > MAX_GROUPS {
+                return Err(Error("query_too_large"));
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -1387,7 +1508,7 @@ fn ratings_page(
     };
     let mut statement = conn.prepare(
         "SELECT agent_id, model, provider, effort, tier, verdict, rounds, reason,
-                checks_passed, checks_failed, checks_not_run, note, updated_ns
+                checks_passed, checks_failed, checks_not_run, note, updated_ns, source
          FROM ratings
          WHERE updated_ns >= ?1 AND (?2 IS NULL OR model = ?2)
            AND (?3 IS NULL OR (updated_ns, agent_id) < (?3, ?4))
@@ -1426,7 +1547,7 @@ fn ratings_page(
             "tier": row.get::<_, Option<String>>(4)?, "verdict": row.get::<_, String>(5)?,
             "rounds": row.get::<_, i64>(6)?, "reason": row.get::<_, Option<String>>(7)?,
             "checks": checks, "note": row.get::<_, Option<String>>(11)?,
-            "updated_unix_ns": updated.to_string(),
+            "updated_unix_ns": updated.to_string(), "source": row.get::<_, String>(13)?,
         }));
     }
     Ok(json!({"ratings": ratings, "next_cursor": if more { next } else { None }}))

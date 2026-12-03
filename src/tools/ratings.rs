@@ -9,7 +9,7 @@ pub const TEMPLATE: &str = include_str!("../../assets/mcp/tools/ratings.txt.j2")
 
 /// Discovery contract for the bounded, newest-first rating page.
 pub fn definition() -> Value {
-    json!({"name":"ratings", "description":"List recent result ratings recorded with rate_result, newest first, up to 90 days.",
+    json!({"name":"ratings", "description":"List recent result ratings recorded with rate_result, newest first, up to 30 days.",
         "inputSchema":{"type":"object","properties":{
             "model":{"type":"string","description":"Exact model identifier"},
             "limit":{"type":"integer","minimum":1,"maximum":20,"default":10},
@@ -37,6 +37,7 @@ pub async fn call(args: Value, templates: &Templates, socket: &Path) -> CallTool
 mod unix {
     use super::*;
     use crate::stats::{self, Operation};
+    use crate::tools::utc_minute;
     use serde::{Deserialize, Serialize};
 
     /// Validated parameters for one page read.
@@ -110,26 +111,6 @@ mod unix {
     struct View {
         rows: Vec<Line>,
         next: Option<String>,
-    }
-
-    /// Format Unix nanoseconds as `YYYY-MM-DD HH:MMZ` in UTC.
-    fn utc_minute(ns: i64) -> String {
-        let minutes = ns.div_euclid(60_000_000_000);
-        let (days, rest) = (minutes.div_euclid(1440), minutes.rem_euclid(1440));
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let day = doy - (153 * mp + 2) / 5 + 1;
-        let month = if mp < 10 { mp + 3 } else { mp - 9 };
-        let year = yoe + era * 400 + i64::from(month <= 2);
-        format!(
-            "{year:04}-{month:02}-{day:02} {:02}:{:02}Z",
-            rest / 60,
-            rest % 60
-        )
     }
 
     /// Render the page, newest first as returned by the service.

@@ -88,6 +88,8 @@ Unauthorized peers are closed without a reply.
 ```
 
 Result ratings add `rate_result` and `ratings` (see [Result ratings](#result-ratings)).
+Task records add `record_task`, `task_stats`, `task_list` and `quota_calibration`
+(see [Task records](#task-records)).
 
 - Success envelope `{"version":1,"ok":true,"data":{...}}`.
 - Error envelope `{"version":1,"ok":false,"error":"query_too_large"}`.
@@ -110,8 +112,8 @@ Result ratings add `rate_result` and `ratings` (see [Result ratings](#result-rat
   reads `rollup_day` for days that ended before raw retention and starts at the
   first whole UTC day inside the window; its leading partial day has no stored
   detail.
-- `status` returns `service_version`, `counters` and `last_sample_time_unix_ns` as a decimal
-  string or null. Counters are process-local and distinguish rejection,
+- `status` returns `service_version`, `counters`, `last_sample_time_unix_ns` as a decimal
+  string or null, `task_record_versions` (`[1]`), `prices_loaded` and `prices_entries`. Counters are process-local and distinguish rejection,
   dropped connections, invalid and ignored records, deduplication, commits,
   expiry, rollup writes and rebuilds, and write failures.
 
@@ -143,9 +145,15 @@ the delegated Run id and holds `model`, optional `provider`, `effort` and
 counts and a note of at most 200 characters. The `ratings` table is created
 additively next to `samples` and is written only through the single writer.
 A later rating of the same Run id replaces the earlier row, keeps its
-first-rated time and sets the last change time. Expiry deletes ratings whose
-last change is older than 90 days (inclusive boundary, 512 per pass), separately
-from the 30-day sample window.
+first-rated time and sets the last change time. Ratings are kept in full for 30
+days after their last change (inclusive boundary). The expiry pass then folds up
+to 512 ratings per pass into `rating_day` in the same transaction that deletes
+them: one row per UTC day of the last change, provider, model, tier, effort and
+source, with the `accepted`, `accepted_after_fixes` and `rejected` counts,
+`rounds_sum` and a JSON map of reason counts. `rating_day` is kept 400 days, and
+`model_stats` adds its days inside `90d` and `365d` windows. A `source` column
+(added by an in-place migration; existing rows are `explicit`) tells
+`rate_result` ratings from ratings derived from Run task records (`run`).
 
 `rate_result` is the only write on the socket. It is refused with `not_permitted`
 unless the peer UID may rate: the service user and `allowed_uids`, or exactly the
@@ -172,7 +180,89 @@ groups as `unknown` under `provider+model`. The object has `rated`, `accepted`
 `accepted_rate`, `accepted_first_time_rate`, `mean_rounds` over all rated results
 and `top_reasons`, up to three `{reason, count}` entries over results that were
 not accepted first time, ordered by count then name. Groups without ratings omit
-the object. Status counters add `ratings_recorded` and `denied_ratings`.
+the object. Status counters add `ratings_recorded`, `denied_ratings` and
+`ratings_folded`. `ratings` rows include `source`.
+
+## Task records
+
+Agent Run pushes one record per terminal execution with `record_task`. The
+contract, including every field, rule and response, is
+[task records v1](task-records.md) with the schema
+[`schemas/task-record.v1.json`](../schemas/task-record.v1.json); this section
+describes how Stats implements it.
+
+**Admission.** `task_writer_uids` lists exactly the UIDs that may call
+`record_task`; it is empty by default and the service user is not implicit. A
+UID listed there is admitted to the socket and its request frame limit is
+65,536 bytes including LF, chosen from the kernel peer UID before any byte is
+read; every other peer keeps 4096 bytes. Any other op from a UID that is only a
+task writer returns `not_permitted`. A `record_task` from an unlisted peer
+returns `not_permitted` and counts `denied_task_writes`.
+
+**Validation** runs before queueing, in order: envelope version
+(`unsupported_version`), `record_version` (`unsupported_record_version` unless
+it is a known version), the schema (`invalid_record`: required keys, no unknown
+keys in the record or `work`, types, enums, label and failure-kind patterns,
+integer bounds up to 2^53−1, non-negative finite numbers), times
+(`invalid_time`: parseable nanoseconds, none more than 300 s ahead, start not
+after finish), then cross-field rules 1–6 and 8 (`invalid_consistency`). A
+record finished more than 30 days ago is acknowledged as `expired` and not
+stored.
+
+**Storage.** The single writer upserts by `(agent_id, sequence)` in one
+transaction: `inserted`, `updated` (stored revision lower), `unchanged` (same
+revision and byte-equal canonical JSON), `stale` (stored revision higher, no
+write) or the error `revision_conflict` (same revision, different content).
+`tasks` keeps the canonical JSON (sorted keys) with `finished_ns`,
+`received_ns`, `model` and `tier` columns; reads return the record unchanged.
+The reply follows the commit; no commit confirmation in 2 s returns
+`write_timeout` and a storage error `write_failed`. Inserted and updated records
+recompute the agent's derived rating in the same transaction: the latest task
+unit whose last record has a current Run verdict becomes `accepted`,
+`accepted_after_fixes` or `rejected` with its rework rounds and reason, source
+`run`. It never replaces an `explicit` rating, and a derived rating with no
+current verdict left is removed.
+
+**Folding.** Records are kept in full for 30 days by finish time. The expiry
+pass folds up to 512 older records per pass into `task_day` and deletes them in
+one transaction, so a record is counted exactly once. `task_day` is keyed by UTC
+day, harness, provider, model, tier and effort (`''` for null) and holds counts,
+status and finish counts, priced count and cost total, per distribution count,
+sum, minimum, maximum and a 1% log-bucket histogram (the rollup encoding),
+work-metric counts and sums, batched-turn sums, metrics versions, and the outcome
+counts, score sum and rework rounds of units whose start record is folded. A unit
+still waiting for its fix round folds as `no_signal`. Days are kept 400 days.
+
+**Reads.** `task_stats` and `task_list` are authorized like `model_stats`.
+Units and outcomes are derived at read time with outcome rules 1. Windows up to
+30 days use stored records and exact percentiles; `90d` and `365d` start at the
+first UTC day boundary inside the window and merge the stored records into the
+`task_day` histograms. Cost is computed at read time from `prices_file`
+(optional, re-read within 10 s after its size or mtime changes; an invalid file
+keeps the previous table and counts `prices_invalid`). A request touching more
+than 100,000 stored records or 1024 groups, or a response of 1 MiB or more,
+returns `query_too_large`.
+
+**Quota calibration.** With `quota_socket` set, the service polls Agent Quota
+`pace_snapshot` every 5 minutes after checking that the server's peer UID is
+`quota_server_uid` (default: the service UID). Each window with a period,
+balance, reset and observation time becomes a row of `quota_polls` keyed by
+`<account>::<lane>`, window and observation time (repeated observations are
+stored once), kept 30 days; resets are identified to the minute. An account
+with any binding carrying `reserve` is marked as shared with the owner. Two
+hours after a reset the writer finalizes the cycle into `quota_cycles` (kept
+400 days) with consumed points, coverage, largest rise and both drivers (USD at
+current prices and model calls) over the observed span, a task contributing
+its overlapping share, then recomputes `quota_calibration`: k per key and
+period label from the median of the newest eight well-covered cycles (at least
+three), the driver with the lower MAD/median, and the leave-one-out error over
+solo intervals. `task_stats` reports `quota_pct` from it and the
+`quota_calibration` op returns it.
+
+Status counters add `tasks_inserted`, `tasks_updated`, `tasks_unchanged`,
+`tasks_stale`, `tasks_expired`, `tasks_invalid`, `denied_task_writes`,
+`tasks_folded`, `prices_invalid`, `quota_polls`, `quota_poll_failures` and
+`quota_cycles_finalized`.
 
 ## Template delivery
 
@@ -180,5 +270,6 @@ The binary retains stdio MCP identity discovery and the template's immutable
 single-binary delivery commands. Service installation is described separately
 in [Install Agent Stats](install.md). CLI reads use the same socket protocol
 as the Hub. The MCP frontend uses the same socket to serve
-[`model_stats`](tools/model_stats.md), [`rate_result`](tools/rate_result.md) and
-[`ratings`](tools/ratings.md) and detect service version mismatches.
+[`model_stats`](tools/model_stats.md), [`rate_result`](tools/rate_result.md),
+[`ratings`](tools/ratings.md), [`task_stats`](tools/task_stats.md) and
+[`task_list`](tools/task_list.md) and detect service version mismatches.

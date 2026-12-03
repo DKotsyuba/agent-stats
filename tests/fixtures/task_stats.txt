@@ -1,0 +1,3 @@
+Tasks over 30d (exact percentiles):
+glm-5.4 (C): 41 tasks · success 88% · wall 6.8 min median (p10–p90 2.0 min–19.8 min) · cost $0.30 median (39 priced) · score 0.69 over 21 rated (first pass 12, after rework 2, reworked 3, rejected 2, replaced 1, failed 1); implicit ok 7, pending 3, no signal 2 of 33 units · quota 5h ~1.2% median (estimate over 30 tasks, median error 31%)
+gpt-6 (no tier): 1 task · no rated units; implicit ok 0, pending 0, no signal 1 of 1 units

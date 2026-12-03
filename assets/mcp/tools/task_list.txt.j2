@@ -1,0 +1,8 @@
+{% for row in rows %}
+{{ row.id }}: {{ row.status }} · {{ row.model }}{% for detail in row.details %} · {{ detail }}{% endfor %} · {{ row.unit }} · {{ row.when }}{{ "\n" -}}
+{% else %}
+No task records.
+{% endfor %}
+{% if next %}
+More: call task_list again with cursor "{{ next }}".
+{% endif %}

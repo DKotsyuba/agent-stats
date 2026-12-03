@@ -104,6 +104,46 @@ enum Commands {
         #[arg(long)]
         cursor: Option<String>,
     },
+    /// Read task statistics per model and dimension as versioned JSON.
+    #[cfg(unix)]
+    TaskStats {
+        #[arg(long, default_value = stats::SOCKET)]
+        socket: PathBuf,
+        /// 24h, 7d, 30d, 90d or 365d.
+        #[arg(long, default_value = "30d")]
+        window: String,
+        /// model, model+tier, model+effort, provider+model or harness+model.
+        #[arg(long, default_value = "model")]
+        group_by: String,
+        #[arg(long)]
+        model: Option<String>,
+        /// Tier letter S–F, or `none` for untiered records.
+        #[arg(long)]
+        tier: Option<String>,
+    },
+    /// Read a newest-first page of stored task records as versioned JSON.
+    #[cfg(unix)]
+    TaskList {
+        #[arg(long, default_value = stats::SOCKET)]
+        socket: PathBuf,
+        #[arg(long)]
+        limit: Option<i64>,
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        agent_id: Option<String>,
+        /// Tier letter S–F, or `none` for untiered records.
+        #[arg(long)]
+        tier: Option<String>,
+    },
+    /// Read quota calibration per quota key and period as versioned JSON.
+    #[cfg(unix)]
+    QuotaCalibration {
+        #[arg(long, default_value = stats::SOCKET)]
+        socket: PathBuf,
+    },
     /// Run the protocol-only stdio endpoint.
     Mcp {
         #[arg(long, default_value = DEFAULT_MCP_SOCKET)]
@@ -259,7 +299,7 @@ impl ServerHandler for Handler {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(
-            "Use model_stats to compare models, rate_result to rate a delegated result, ratings to list ratings and get_status for frontend identity.",
+            "Use model_stats to compare models, task_stats to compare delegated task outcomes, time, cost and quota, task_list to list task records, rate_result to rate a delegated result, ratings to list ratings and get_status for frontend identity.",
         )
     }
     /// Return the static catalog; modern requests cache it privately for 60 seconds.
@@ -437,6 +477,50 @@ async fn main() -> ExitCode {
         }
         #[cfg(unix)]
         Commands::Status { socket } => stats_read(&socket, stats::Operation::Status).await,
+        #[cfg(unix)]
+        Commands::TaskStats {
+            socket,
+            window,
+            group_by,
+            model,
+            tier,
+        } => {
+            stats_read(
+                &socket,
+                stats::Operation::TaskStats {
+                    window,
+                    group_by,
+                    model,
+                    tier,
+                },
+            )
+            .await
+        }
+        #[cfg(unix)]
+        Commands::TaskList {
+            socket,
+            limit,
+            cursor,
+            model,
+            agent_id,
+            tier,
+        } => {
+            stats_read(
+                &socket,
+                stats::Operation::TaskList {
+                    limit,
+                    cursor,
+                    model,
+                    agent_id,
+                    tier,
+                },
+            )
+            .await
+        }
+        #[cfg(unix)]
+        Commands::QuotaCalibration { socket } => {
+            stats_read(&socket, stats::Operation::QuotaCalibration).await
+        }
         Commands::SelfInstall {
             bundle,
             home,

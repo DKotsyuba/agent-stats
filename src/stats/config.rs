@@ -22,6 +22,14 @@ pub(super) struct Config {
     pub allowed_uids: Vec<u32>,
     /// Exact UIDs that may write result ratings. When absent, anyone who may read may rate.
     pub rating_uids: Option<Vec<u32>>,
+    /// Exact UIDs that may push task records with `record_task`; empty disables the op.
+    pub task_writer_uids: Vec<u32>,
+    /// Optional owner-maintained API list prices for read-time task cost.
+    pub prices_file: PathBuf,
+    /// Agent Quota socket polled for `pace_snapshot`; quota calibration is off when absent.
+    pub quota_socket: Option<PathBuf>,
+    /// Kernel UID the Agent Quota server must have; defaults to the service's own UID.
+    pub quota_server_uid: Option<u32>,
     pub token_file: PathBuf,
     pub digest_key_file: PathBuf,
     pub provider_labels: BTreeMap<String, String>,
@@ -42,6 +50,10 @@ impl Default for Config {
             socket: SOCKET.into(),
             allowed_uids: Vec::new(),
             rating_uids: None,
+            task_writer_uids: Vec::new(),
+            prices_file: "/etc/agent-stats/prices.toml".into(),
+            quota_socket: None,
+            quota_server_uid: None,
             token_file: "/etc/agent-stats/ingest.token".into(),
             digest_key_file: "/etc/agent-stats/digest.key".into(),
             provider_labels: BTreeMap::new(),
@@ -70,8 +82,10 @@ impl Config {
                 &config.socket,
                 &config.token_file,
                 &config.digest_key_file,
+                &config.prices_file,
             ]
             .into_iter()
+            .chain(&config.quota_socket)
             .all(|path| path.is_absolute())
             || !(1..=1024 * 1024).contains(&config.max_body_bytes)
             || !(1..=1024).contains(&config.max_records)
@@ -190,4 +204,31 @@ pub(super) fn lock(path: &Path) -> Result<File, Error> {
     }
     fs2::FileExt::try_lock_exclusive(&file).map_err(|_| Error("already_running"))?;
     Ok(file)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "Test setup failures should include their cause"
+)]
+mod tests {
+    use super::*;
+
+    /// The shipped example parses, also with its optional task and quota settings enabled.
+    #[test]
+    fn example_config_parses() {
+        let example = include_str!("../../examples/agent-stats.toml");
+        let config: Config = toml::from_str(example).expect("example");
+        assert!(config.task_writer_uids.is_empty() && config.quota_socket.is_none());
+        let enabled = example
+            .replace("# prices_file", "prices_file")
+            .replace("# quota_socket", "quota_socket")
+            .replace("# quota_server_uid", "quota_server_uid");
+        let config: Config = toml::from_str(&enabled).expect("enabled example");
+        assert_eq!(config.quota_server_uid, Some(999));
+        assert_eq!(
+            config.prices_file,
+            Path::new("/etc/agent-stats/prices.toml")
+        );
+    }
 }

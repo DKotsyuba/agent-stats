@@ -18,7 +18,9 @@ in the Agent Stats database.
 
 Rating the same `agent_id` again replaces the earlier rating, so a retry is
 safe; the first-rated time is kept and the last change time is updated. Ratings
-expire 90 days after their last change.
+are kept 30 days after their last change, then folded into daily counts kept 400
+days. A rating written here is `explicit` and replaces any rating Agent Stats
+derived from Run task records for the same id; derived ratings never replace it.
 
 Success text:
 

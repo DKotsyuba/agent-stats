@@ -2,7 +2,8 @@
 use super::{
     Error, Rating, State, Write,
     api::{self, Operation, Request},
-    config, now_ns, store,
+    config::{self, Config},
+    now_ns, store, task,
 };
 use serde_json::{Value, json};
 use std::{
@@ -21,6 +22,10 @@ use tokio::{
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REQUEST: u64 = 4096;
+/// Frame limit, including LF, for peers listed in `task_writer_uids`.
+const MAX_TASK_REQUEST: u64 = 65_536;
+/// Records whose finish time is older than this are acknowledged as expired and not stored.
+const TASK_RETENTION_NS: i64 = super::RETENTION_NS;
 const MAX_RESPONSE: u64 = 1024 * 1024;
 
 /// Own the published socket inode until the listener finishes.
@@ -67,11 +72,17 @@ pub(super) async fn bind(path: &Path) -> Result<(UnixListener, Endpoint), Error>
 }
 
 /// Admit only configured UIDs and the service user, before any request bytes are read.
-/// A UID listed only for ratings is admitted so it can write; reads re-check the reader policy.
-pub(super) fn authorized(stream: &UnixStream, allowed: &[u32], rating: Option<&[u32]>) -> bool {
+/// A UID listed only for ratings or task writes is admitted so it can write; every op re-checks
+/// its own policy.
+pub(super) fn authorized(stream: &UnixStream, config: &Config) -> bool {
     stream.peer_cred().is_ok_and(|peer| {
         let (owner, peer) = (rustix::process::geteuid().as_raw(), peer.uid());
-        allowed_uid(owner, allowed, peer) || rating.is_some_and(|uids| uids.contains(&peer))
+        allowed_uid(owner, &config.allowed_uids, peer)
+            || config
+                .rating_uids
+                .as_deref()
+                .is_some_and(|uids| uids.contains(&peer))
+            || config.task_writer_uids.contains(&peer)
     })
 }
 
@@ -91,10 +102,12 @@ fn may_rate(owner: u32, allowed: &[u32], rating: Option<&[u32]>, peer: u32) -> b
 /// Process one admitted connection with independently bounded frame and write times.
 pub(super) async fn connection(mut stream: UnixStream, state: Arc<State>) {
     let peer = stream.peer_cred().map(|peer| peer.uid());
-    let result = match (
-        timeout(IO_TIMEOUT, line(&mut stream, MAX_REQUEST)).await,
-        peer,
-    ) {
+    // The kernel peer UID selects the frame limit before any byte is read.
+    let limit = match &peer {
+        Ok(uid) if state.config.task_writer_uids.contains(uid) => MAX_TASK_REQUEST,
+        _ => MAX_REQUEST,
+    };
+    let result = match (timeout(IO_TIMEOUT, line(&mut stream, limit)).await, peer) {
         (Ok(Ok(input)), Ok(peer)) => dispatch(&input, peer, state).await,
         _ => Err(Error("invalid_request")),
     };
@@ -145,6 +158,13 @@ async fn dispatch(input: &[u8], peer: u32, state: Arc<State>) -> Result<Value, E
             }
             return rate(rating, state).await;
         }
+        Operation::RecordTask { record } => {
+            if !config.task_writer_uids.contains(&peer) {
+                state.counters.denied_task_writes.add(1);
+                return Err(Error("not_permitted"));
+            }
+            return record_task(record, state).await;
+        }
         operation => operation,
     };
     if !allowed_uid(owner, &config.allowed_uids, peer) {
@@ -159,7 +179,14 @@ async fn dispatch(input: &[u8], peer: u32, state: Arc<State>) -> Result<Value, E
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let conn = store::reader(&state.database)?;
-        api::read(&conn, operation, now_ns(), &state.counters)
+        let prices = state.prices.current(&state.counters);
+        api::read(
+            &conn,
+            operation,
+            now_ns(),
+            &state.counters,
+            prices.as_deref(),
+        )
     })
     .await
     .map_err(|_| Error("read_failed"))?
@@ -183,6 +210,36 @@ async fn rate(rating: Rating, state: Arc<State>) -> Result<Value, Error> {
     let mut data = summary;
     data["replaced"] = json!(replaced);
     data["updated_unix_ns"] = json!(now.to_string());
+    Ok(data)
+}
+
+/// Validate one task record, then queue it on the single writer and report its committed effect.
+async fn record_task(record: Value, state: Arc<State>) -> Result<Value, Error> {
+    let now = now_ns();
+    let checked = task::check(record, now).inspect_err(|_| state.counters.tasks_invalid.add(1))?;
+    let mut data = json!({"agent_id": checked.record.agent_id, "sequence": checked.record.sequence,
+        "revision": checked.record.revision});
+    if checked.finished_ns < now - TASK_RETENTION_NS {
+        state.counters.tasks_expired.add(1);
+        data["result"] = json!("expired");
+        data["stored_revision"] = Value::Null;
+        return Ok(data);
+    }
+    let (reply, result) = oneshot::channel();
+    state
+        .writer
+        .try_send(Write::Task(Box::new(checked), now, reply))
+        .map_err(|_| Error("busy"))?;
+    let (effect, stored) = timeout(IO_TIMEOUT, result)
+        .await
+        .map_err(|_| Error("write_timeout"))?
+        .map_err(|_| Error("write_failed"))?
+        .map_err(|error| match error.0 {
+            "revision_conflict" => error,
+            _ => Error("write_failed"),
+        })?;
+    data["result"] = json!(effect.as_str());
+    data["stored_revision"] = json!(stored);
     Ok(data)
 }
 
@@ -230,7 +287,14 @@ mod tests {
         let (peer, _other_end) = UnixStream::pair().expect("socket pair");
         let uid = peer.peer_cred().expect("kernel peer credentials").uid();
         let other = uid ^ 1;
-        assert!(authorized(&peer, &[], None));
+        let config = Config::default();
+        assert!(authorized(&peer, &config));
+        let other_config = Config {
+            allowed_uids: vec![other],
+            ..Config::default()
+        };
+        // The service user is always admitted; a task writer is admitted by its list alone.
+        assert!(authorized(&peer, &other_config));
         assert!(!allowed_uid(other, &[], uid));
         assert!(!allowed_uid(other, &[other ^ 2], uid));
         assert!(allowed_uid(other, &[uid], uid));

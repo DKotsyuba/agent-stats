@@ -2,12 +2,20 @@
 mod api;
 mod codex;
 mod config;
+mod fold;
 mod histogram;
 mod http;
 mod normalize;
+mod prices;
+mod quota;
 mod rollup;
 mod socket;
 mod store;
+mod task;
+mod taskread;
+mod taskstore;
+#[cfg(test)]
+mod tasktests;
 
 pub(crate) use api::{Bucket, Checks, Group, Operation, Rating, Reason, Tier, Verdict, Window};
 use config::Config;
@@ -32,8 +40,8 @@ use tokio::{
 pub(crate) const SOCKET: &str = config::SOCKET;
 const HOUR_NS: i64 = 3_600_000_000_000;
 const RETENTION_NS: i64 = 30 * 24 * HOUR_NS;
-/// Ratings outlive raw samples so a model comparison keeps its acceptance history.
-const RATING_RETENTION_NS: i64 = 90 * 24 * HOUR_NS;
+/// Ratings are kept in full for 30 days, then folded into daily aggregates kept 400 days.
+const RATING_RETENTION_NS: i64 = RETENTION_NS;
 const MAX_SOCKET_CONNECTIONS: usize = 16;
 const HTTP_CONNECTION_HEADROOM: usize = 16;
 
@@ -95,6 +103,19 @@ struct Counters {
     rollup_upserts: Count,
     rollup_backfill_days: Count,
     pruned_rollups: Count,
+    tasks_inserted: Count,
+    tasks_updated: Count,
+    tasks_unchanged: Count,
+    tasks_stale: Count,
+    tasks_expired: Count,
+    tasks_invalid: Count,
+    denied_task_writes: Count,
+    tasks_folded: Count,
+    ratings_folded: Count,
+    prices_invalid: Count,
+    quota_polls: Count,
+    quota_poll_failures: Count,
+    quota_cycles_finalized: Count,
 }
 
 impl Counters {
@@ -113,6 +134,13 @@ impl Counters {
             "ratings_recorded": self.ratings_recorded.get(), "denied_ratings": self.ratings_denied.get(),
             "rollup_upserts": self.rollup_upserts.get(), "rollup_backfill_days": self.rollup_backfill_days.get(),
             "pruned_rollups": self.pruned_rollups.get(),
+            "tasks_inserted": self.tasks_inserted.get(), "tasks_updated": self.tasks_updated.get(),
+            "tasks_unchanged": self.tasks_unchanged.get(), "tasks_stale": self.tasks_stale.get(),
+            "tasks_expired": self.tasks_expired.get(), "tasks_invalid": self.tasks_invalid.get(),
+            "denied_task_writes": self.denied_task_writes.get(), "tasks_folded": self.tasks_folded.get(),
+            "ratings_folded": self.ratings_folded.get(), "prices_invalid": self.prices_invalid.get(),
+            "quota_polls": self.quota_polls.get(), "quota_poll_failures": self.quota_poll_failures.get(),
+            "quota_cycles_finalized": self.quota_cycles_finalized.get(),
         })
     }
 }
@@ -122,6 +150,15 @@ enum Write {
     Batch(normalize::Batch, oneshot::Sender<Result<(), Error>>),
     /// One rating and the time it is recorded at; the reply says whether an earlier rating was replaced.
     Rating(Box<Rating>, i64, oneshot::Sender<Result<bool, Error>>),
+    /// One validated task record and the time it is received at; the reply is its effect and the
+    /// revision stored afterwards.
+    Task(
+        Box<task::Checked>,
+        i64,
+        oneshot::Sender<Result<(taskstore::Upsert, u64), Error>>,
+    ),
+    /// Observations of one Agent Quota poll and the poll time.
+    Quota(Vec<quota::Poll>, i64),
     Expire,
 }
 
@@ -135,6 +172,7 @@ struct State {
     requests: Semaphore,
     reads: Arc<Semaphore>,
     counters: Arc<Counters>,
+    prices: Arc<prices::Prices>,
 }
 
 /// Read Unix time in nanoseconds for window and retention decisions.
@@ -147,7 +185,12 @@ fn now_ns() -> i64 {
 }
 
 /// Own the SQLite connection until all admitted write messages have completed.
-fn writer(mut conn: rusqlite::Connection, mut queue: mpsc::Receiver<Write>, counters: &Counters) {
+fn writer(
+    mut conn: rusqlite::Connection,
+    mut queue: mpsc::Receiver<Write>,
+    counters: &Counters,
+    prices: &prices::Prices,
+) {
     let mut pairing = codex::Pairing::default();
     while let Some(message) = queue.blocking_recv() {
         match message {
@@ -173,17 +216,67 @@ fn writer(mut conn: rusqlite::Connection, mut queue: mpsc::Receiver<Write>, coun
                 }
                 let _ = reply.send(result);
             }
+            Write::Task(checked, now, reply) => {
+                let result = taskstore::record(&mut conn, &checked, now);
+                match &result {
+                    Ok((taskstore::Upsert::Inserted, _)) => counters.tasks_inserted.add(1),
+                    Ok((taskstore::Upsert::Updated, _)) => counters.tasks_updated.add(1),
+                    Ok((taskstore::Upsert::Unchanged, _)) => counters.tasks_unchanged.add(1),
+                    Ok((taskstore::Upsert::Stale, _)) => counters.tasks_stale.add(1),
+                    Err(error) if error.0 == "revision_conflict" => {}
+                    Err(_) => counters.write_failed.add(1),
+                }
+                let _ = reply.send(result);
+            }
+            Write::Quota(polls, now) => {
+                let table = prices.current(counters);
+                match quota::store(&mut conn, &polls, now, table.as_deref()) {
+                    Ok(stored) => {
+                        counters.quota_polls.add(1);
+                        counters.quota_cycles_finalized.add(stored.cycles);
+                    }
+                    Err(_) => counters.quota_poll_failures.add(1),
+                }
+            }
             Write::Expire => {
                 pairing.expire(std::time::Instant::now());
-                match store::expire(&conn, now_ns()) {
-                    Ok((pruned, rollups)) => {
-                        counters.pruned.add(pruned);
-                        counters.pruned_rollups.add(rollups);
+                let table = prices.current(counters);
+                match store::expire(&mut conn, now_ns(), table.as_deref()) {
+                    Ok(expired) => {
+                        counters.pruned.add(expired.samples + expired.quota);
+                        counters
+                            .pruned_rollups
+                            .add(expired.rollups + expired.folded.days);
+                        counters.tasks_folded.add(expired.folded.tasks);
+                        counters.ratings_folded.add(expired.folded.ratings);
                     }
                     Err(_) => counters.retention_failed.add(1),
                 }
             }
         }
+    }
+}
+
+/// Poll Agent Quota once and queue the observations; a failure only counts.
+async fn poll_quota(state: Arc<State>) {
+    let Some(path) = &state.config.quota_socket else {
+        return;
+    };
+    let server = state
+        .config
+        .quota_server_uid
+        .unwrap_or_else(|| rustix::process::geteuid().as_raw());
+    let polled = quota::fetch(path, server)
+        .await
+        .and_then(|result| quota::parse_snapshot(&result));
+    let queued = polled.and_then(|polls| {
+        state
+            .writer
+            .try_send(Write::Quota(polls, now_ns()))
+            .map_err(|_| Error("busy"))
+    });
+    if queued.is_err() {
+        state.counters.quota_poll_failures.add(1);
     }
 }
 
@@ -201,6 +294,7 @@ pub(crate) async fn serve(path: &Path) -> Result<(), Error> {
     let (_lock, conn, backfill_days) = store::prepare(&config.state_dir)?;
     let counters = Arc::new(Counters::default());
     counters.rollup_backfill_days.add(backfill_days);
+    let prices = Arc::new(prices::Prices::load(&config.prices_file, &counters));
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|_| Error("http_bind_failed"))?;
@@ -217,12 +311,18 @@ pub(crate) async fn serve(path: &Path) -> Result<(), Error> {
         digest_key,
         writer: send,
         counters: counters.clone(),
+        prices: prices.clone(),
     });
-    let mut writer_task = tokio::task::spawn_blocking(move || writer(conn, receive, &counters));
+    let mut writer_task =
+        tokio::task::spawn_blocking(move || writer(conn, receive, &counters, &prices));
     let mut http_tasks = JoinSet::new();
     let mut socket_tasks = JoinSet::new();
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut quota_tick = tokio::time::interval(quota::POLL_INTERVAL);
+    quota_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut quota_tasks = JoinSet::new();
+    let polling = state.config.quota_socket.is_some();
     let mut writer_finished = false;
     let outcome = loop {
         tokio::select! {
@@ -233,6 +333,10 @@ pub(crate) async fn serve(path: &Path) -> Result<(), Error> {
                 break Err(Error("writer_stopped"));
             }
             _ = expiry.tick() => { let _ = state.writer.try_send(Write::Expire); }
+            _ = quota_tick.tick(), if polling && quota_tasks.is_empty() => {
+                quota_tasks.spawn(poll_quota(state.clone()));
+            }
+            _ = quota_tasks.join_next(), if !quota_tasks.is_empty() => {}
             _ = http_tasks.join_next(), if !http_tasks.is_empty() => {}
             _ = socket_tasks.join_next(), if !socket_tasks.is_empty() => {}
             accepted = listener.accept() => {
@@ -245,11 +349,7 @@ pub(crate) async fn serve(path: &Path) -> Result<(), Error> {
             }
             accepted = read_listener.accept() => {
                 let Ok((stream, _)) = accepted else { break Err(Error("socket_accept_failed")) };
-                if !socket::authorized(
-                    &stream,
-                    &state.config.allowed_uids,
-                    state.config.rating_uids.as_deref(),
-                ) {
+                if !socket::authorized(&stream, &state.config) {
                     state.counters.socket_denied.add(1);
                 } else if socket_tasks.len() >= MAX_SOCKET_CONNECTIONS {
                     state.counters.connection_dropped.add(1);
@@ -262,6 +362,7 @@ pub(crate) async fn serve(path: &Path) -> Result<(), Error> {
     drop(listener);
     drop(read_listener);
     http_tasks.shutdown().await;
+    quota_tasks.shutdown().await;
     // Reads have bounded frames and work. Join them so none outlive the database lock.
     while socket_tasks.join_next().await.is_some() {}
     drop(state);

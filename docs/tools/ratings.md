@@ -1,7 +1,7 @@
 # ratings
 
 List recent ratings recorded with [`rate_result`](rate_result.md), newest change
-first, up to 90 days back.
+first, up to 30 days back.
 
 Arguments: `model` filters by exact identifier, `limit` is 1 to 20 (default 10;
 the CLI allows up to 100) and `cursor` continues from a previous page. Pages are
@@ -18,6 +18,7 @@ More: call ratings again with cursor "1794990000000000000:run_1".
 
 Text shortens notes to 80 characters. `structuredContent` has the socket envelope:
 `ratings` (each with `agent_id`, `model`, `provider`, `effort`, `tier`, `verdict`,
-`rounds`, `reason`, `checks`, `note` and `updated_unix_ns` as a decimal string)
+`rounds`, `reason`, `checks`, `note`, `updated_unix_ns` as a decimal string and
+`source`, `explicit` or `run` for ratings derived from Run task records)
 and `next_cursor` (null on the last page). An empty result prints
 `No ratings recorded.`. `agent-stats ratings` returns the same envelope as JSON.
