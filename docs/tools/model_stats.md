@@ -18,7 +18,10 @@ the suffix. The structured `ratings` object adds `rated`, `accepted`,
 `mean_rounds` and up to three `top_reasons` over results that were not accepted
 first time. The
 complete versioned socket response in `structuredContent` includes sample
-counts and unrounded distributions. When the text exceeds the presentation
+counts and unrounded distributions: exact count, mean, minimum and maximum, and
+p10, median, p90 and p95 within 1% relative (`percentile_method`
+`log_buckets_1pct`). The socket and CLI also accept `90d` and `365d`; this tool
+keeps `24h`, `7d` and `30d`. When the text exceeds the presentation
 budget, the tool still returns the complete structured result.
 
 Run the frontend with `agent-stats mcp`. It uses

@@ -40,10 +40,37 @@ The writer commits one batch atomically and responds with HTTP 200 only after
 successful persistence or when the batch has no eligible records. Database
 write errors, including disk full, return 503 and leave the writer available
 for retries. A 256 MiB SQLite main-file page limit bounds retained data volume.
-Expiry deletes up to 512 rows per pass, once per second when the writer has
+Expiry deletes up to 512 rows per table per pass, once per second when the writer has
 capacity, and preserves the inclusive 30-day boundary. Reads enforce the
 current rolling window regardless of the expiry pass. SQLite can reuse freed
 pages while the file stays allocated.
+
+## Rollups
+
+The same transaction that stores a batch adds every newly inserted sample (a
+duplicate never counts) to two rollup tables keyed by harness, provider, model and
+effort (an empty string encodes a missing effort): `rollup_hour` per UTC hour and
+`rollup_day` per UTC day. A failed batch, including disk full, leaves neither raw
+rows nor rollups. A row holds the call count, sums of reported input, output,
+cache read, cache creation and reasoning tokens, and for speed and TTFT the
+eligible count, sum, minimum, maximum and a histogram; speed rows also count
+eligible samples with estimated durations. Speed eligibility is evaluated once,
+at insert.
+
+Histograms use fixed log-scale buckets with 1% relative accuracy:
+γ = 1.01/0.99, a positive value `v` falls in bucket `⌈log_γ v⌉` and the bucket's
+representative `2γ^i/(γ+1)` is within 1% of every value in it; zero has its own
+exact bucket. They are stored as a sparse BLOB (format byte, zero count, bucket
+count, then zigzag index delta and count varints) and merge exactly by adding
+counts, so hours, days and keys combine in any order.
+
+Raw samples and hourly rollups are kept 30 days; the hour holding the boundary
+is kept. Daily rollups are kept 400 days; the day holding that boundary is kept.
+Before the listeners bind, the service rebuilds rollups from raw samples one UTC
+day per transaction (deleting and rewriting that day, so an interrupted rebuild
+repeats safely) unless the `meta` row `rollup_definition` matches the current
+rules. Status counts the rebuilt days in `rollup_backfill_days`, rollup rows
+written in `rollup_upserts` and expired rollup rows in `pruned_rollups`.
 
 ## Hub socket protocol v1
 
@@ -68,31 +95,44 @@ Result ratings add `rate_result` and `ratings` (see [Result ratings](#result-rat
   and storage failures use the same envelope with their own code.
 - `model_stats` returns `window`, `group_by` and `groups`. Each group has a
   `key` with `model` and the requested additional dimension, and a `metrics`
-  object. Windows are `24h`, `7d`, `30d`. Groupings are `model`,
+  object. Windows are `24h`, `7d`, `30d`, `90d` and `365d`. Groupings are `model`,
   `provider+model`, `model+effort` and `harness+model`. Missing effort is JSON null.
   An optional `model` request field filters by exact identifier before aggregation.
 - `model_series` returns `window`, `model`, `bucket` and ascending `buckets`,
   each with `start_unix_ns` as a decimal string and `metrics`. Buckets are
   UTC-aligned `hour` or `day`, with empty buckets included. The window may
-  cover part of the first or last bucket.
+  cover part of the first or last bucket. Hour buckets are refused with
+  `invalid_bucket` for windows longer than 30 days.
+- Both also return `window_start_unix_ns`, the inclusive start actually read, as
+  a decimal string, and `percentile_method` `log_buckets_1pct`. A window up to
+  30 days reads whole hours from `rollup_hour` and the partial hours at both ends
+  from raw samples, so it starts exactly at `now − window`. A longer window
+  reads `rollup_day` for days that ended before raw retention and starts at the
+  first whole UTC day inside the window; its leading partial day has no stored
+  detail.
 - `status` returns `service_version`, `counters` and `last_sample_time_unix_ns` as a decimal
   string or null. Counters are process-local and distinguish rejection,
   dropped connections, invalid and ignored records, deduplication, commits,
-  expiry and write failures.
+  expiry, rollup writes and rebuilds, and write failures.
 
 The shared `metrics` object contains the total call `count` and two
 distributions, `speed_tokens_per_second` and `ttft_ms`. Each distribution
-has its own eligible `count`, plus `mean`, `median`, `min`, `max`, `p10`
-and `p90` (all null when that distribution is empty). Percentiles use exact
-raw samples with linear interpolation at rank `(n−1)p`. Speed is a
+has its own eligible `count`, plus `mean`, `median`, `min`, `max`, `p10`,
+`p90` and `p95` (all null when that distribution is empty). `count`, `min`,
+`max` and `mean` are exact. Percentiles interpolate linearly between the
+values at the ranks around `(n−1)p`, like the previous exact method; ranks 0
+and n−1 use the exact extremes and other ranks the histogram bucket
+representative clamped to them, so each percentile is within 1% relative of
+the exact value. Raw samples read for partial hours go through the same
+histograms. Speed is a
 client-observed estimate of `output_tokens × 1000 / (duration_ms − ttft_ms)`
 when output is at least 100 tokens, duration minus TTFT is at least 50 ms and at least a fifth of the
 duration (shorter answers are dominated by the end-of-stream tail; a smaller share means the body arrived
 as one burst, e.g. after unstreamed thinking or a buffering gateway).
 The metrics object includes `speed_estimated`, true when any contributing
 speed sample uses an estimated duration. TTFT is independent of speed.
-Reads exceeding 100,000 eligible rows for the
-request or 1024 groups fail with `query_too_large`, preserving exactness.
+Reads exceeding 1024 groups, 100,000 raw rows (partial hours only) or
+500,000 rollup rows fail with `query_too_large`.
 
 ## Result ratings
 

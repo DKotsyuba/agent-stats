@@ -2,8 +2,10 @@
 mod api;
 mod codex;
 mod config;
+mod histogram;
 mod http;
 mod normalize;
+mod rollup;
 mod socket;
 mod store;
 
@@ -90,6 +92,9 @@ struct Counters {
     retention_failed: Count,
     ratings_recorded: Count,
     ratings_denied: Count,
+    rollup_upserts: Count,
+    rollup_backfill_days: Count,
+    pruned_rollups: Count,
 }
 
 impl Counters {
@@ -106,6 +111,8 @@ impl Counters {
             "failed_write_records": self.write_failed_records.get(), "disk_full_batches": self.disk_full.get(),
             "failed_retention_batches": self.retention_failed.get(),
             "ratings_recorded": self.ratings_recorded.get(), "denied_ratings": self.ratings_denied.get(),
+            "rollup_upserts": self.rollup_upserts.get(), "rollup_backfill_days": self.rollup_backfill_days.get(),
+            "pruned_rollups": self.pruned_rollups.get(),
         })
     }
 }
@@ -145,12 +152,11 @@ fn writer(mut conn: rusqlite::Connection, mut queue: mpsc::Receiver<Write>, coun
     while let Some(message) = queue.blocking_recv() {
         match message {
             Write::Batch(mut batch, reply) => {
-                let result = store::insert(&mut conn, &mut pairing, &mut batch).map(
-                    |(inserted, duplicate)| {
-                        counters.inserted.add(inserted);
-                        counters.duplicate.add(duplicate);
-                    },
-                );
+                let result = store::insert(&mut conn, &mut pairing, &mut batch).map(|stored| {
+                    counters.inserted.add(stored.inserted);
+                    counters.duplicate.add(stored.duplicate);
+                    counters.rollup_upserts.add(stored.rollup_upserts);
+                });
                 if let Err(error) = &result {
                     counters.write_failed.add(1);
                     counters.write_failed_records.add(batch.sample_count());
@@ -170,7 +176,10 @@ fn writer(mut conn: rusqlite::Connection, mut queue: mpsc::Receiver<Write>, coun
             Write::Expire => {
                 pairing.expire(std::time::Instant::now());
                 match store::expire(&conn, now_ns()) {
-                    Ok(pruned) => counters.pruned.add(pruned),
+                    Ok((pruned, rollups)) => {
+                        counters.pruned.add(pruned);
+                        counters.pruned_rollups.add(rollups);
+                    }
                     Err(_) => counters.retention_failed.add(1),
                 }
             }
@@ -188,7 +197,10 @@ pub(crate) async fn serve(path: &Path) -> Result<(), Error> {
     }
     let token_hash = digest::digest(&digest::SHA256, &token);
     let digest_key = hmac::Key::new(hmac::HMAC_SHA256, &secret);
-    let (_lock, conn) = store::prepare(&config.state_dir)?;
+    // Rollups are backfilled before any listener binds, so every served read sees them.
+    let (_lock, conn, backfill_days) = store::prepare(&config.state_dir)?;
+    let counters = Arc::new(Counters::default());
+    counters.rollup_backfill_days.add(backfill_days);
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|_| Error("http_bind_failed"))?;
@@ -196,7 +208,6 @@ pub(crate) async fn serve(path: &Path) -> Result<(), Error> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| Error("signal_setup_failed"))?;
     let (send, receive) = mpsc::channel(config.write_backlog);
-    let counters = Arc::new(Counters::default());
     let state = Arc::new(State {
         database: config.state_dir.join("stats.sqlite3"),
         requests: Semaphore::new(config.max_requests),

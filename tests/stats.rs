@@ -220,8 +220,11 @@ fn sample_replay_and_exact_aggregates() {
     let metric = &group["metrics"]["ttft_ms"];
     assert_eq!(
         metric,
-        &json!({"count":2,"mean":619.0,"median":619.0,"min":594.0,"max":644.0,"p10":599.0,"p90":639.0})
+        &json!({"count":2,"mean":619.0,"median":619.0,"min":594.0,"max":644.0,"p10":599.0,"p90":639.0,"p95":641.5})
     );
+    // Two values interpolate between the exact extremes; larger sets are within 1% relative.
+    assert_eq!(data["percentile_method"], "log_buckets_1pct");
+    assert!(data["window_start_unix_ns"].is_string());
     assert!(group["metrics"]["speed_tokens_per_second"]["median"].is_null());
     assert_eq!(group["metrics"]["speed_estimated"], false);
 
@@ -251,6 +254,9 @@ fn sample_replay_and_exact_aggregates() {
     assert_eq!(status["counters"]["inserted_records"], 2);
     assert_eq!(status["counters"]["duplicate_records"], 1);
     assert_eq!(status["counters"]["ignored_records"], 2);
+    // One hour row and one day row per committed batch with new samples.
+    assert_eq!(status["counters"]["rollup_upserts"], 4);
+    assert_eq!(status["counters"]["rollup_backfill_days"], 0);
     assert!(status["last_sample_time_unix_ns"].is_string());
 
     let path = service.home.path().join("db/stats.sqlite3");

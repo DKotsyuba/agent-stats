@@ -27,7 +27,7 @@ enum Commands {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Read exact rolling model aggregates as versioned JSON.
+    /// Read rolling model aggregates (exact counts, percentiles within 1%) as versioned JSON.
     #[cfg(unix)]
     Stats {
         #[arg(long, default_value = stats::SOCKET)]

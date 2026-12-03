@@ -1,12 +1,18 @@
-//! Versioned read operations and exact, bounded in-memory aggregates.
-use super::{Counters, Error, HOUR_NS, RATING_RETENTION_NS, RETENTION_NS};
+//! Versioned read operations over rollups and recent raw samples, with bounded aggregates.
+use super::{
+    Counters, Error, HOUR_NS, RATING_RETENTION_NS, RETENTION_NS, histogram,
+    rollup::{self, Agg, DAY_NS, Pending, Table},
+};
 use clap::ValueEnum;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Ratings and raw samples read per request; raw samples only fill partial hours.
 const MAX_ROWS: usize = 100_000;
+/// Rollup rows read per request, a guard far above a 30-day window of active keys.
+const MAX_ROLLUP_ROWS: usize = 500_000;
 const MAX_GROUPS: usize = 1024;
 
 /// Supported rolling windows use fixed UTC durations.
@@ -21,15 +27,75 @@ pub(crate) enum Window {
     #[serde(rename = "30d")]
     #[value(name = "30d")]
     Month,
+    /// Older than 30 days is served from daily rollups starting at the first whole UTC day.
+    #[serde(rename = "90d")]
+    #[value(name = "90d")]
+    Quarter,
+    #[serde(rename = "365d")]
+    #[value(name = "365d")]
+    Year,
 }
 
 impl Window {
     /// Convert the rolling window to nanoseconds.
     fn nanos(self) -> i64 {
         match self {
-            Self::Day => 24 * HOUR_NS,
-            Self::Week => 7 * 24 * HOUR_NS,
+            Self::Day => DAY_NS,
+            Self::Week => 7 * DAY_NS,
             Self::Month => RETENTION_NS,
+            Self::Quarter => 90 * DAY_NS,
+            Self::Year => 365 * DAY_NS,
+        }
+    }
+}
+
+/// Which store serves each part of a window.
+#[derive(Debug, PartialEq, Eq)]
+struct Sources {
+    /// Effective inclusive start: `now − window`, or the next UTC day for windows longer than
+    /// raw retention, whose leading partial day has no stored detail.
+    start: i64,
+    /// Daily rollups serve `[start, hours.0)` when the window is longer than raw retention.
+    days: (i64, i64),
+    /// Hourly rollups serve whole hours.
+    hours: (i64, i64),
+    /// Raw samples serve the partial hours at both ends (inclusive ranges).
+    raw: Vec<(i64, i64)>,
+}
+
+impl Sources {
+    /// Split a window ending at `now` into daily, hourly and raw parts that never overlap.
+    fn new(window: Window, now: i64) -> Self {
+        let nominal = now - window.nanos();
+        let hours_end = rollup::floor(now, HOUR_NS);
+        if window.nanos() > RETENTION_NS {
+            let start = rollup::ceil(nominal, DAY_NS);
+            let days_end = rollup::ceil(now - RETENTION_NS, DAY_NS);
+            return Self {
+                start,
+                days: (start, days_end),
+                hours: (days_end, hours_end),
+                raw: vec![(hours_end, now)],
+            };
+        }
+        let hours_start = rollup::ceil(nominal, HOUR_NS);
+        if hours_start >= hours_end {
+            return Self {
+                start: nominal,
+                days: (nominal, nominal),
+                hours: (hours_start, hours_start),
+                raw: vec![(nominal, now)],
+            };
+        }
+        let mut raw = vec![(hours_end, now)];
+        if nominal < hours_start {
+            raw.insert(0, (nominal, hours_start - 1));
+        }
+        Self {
+            start: nominal,
+            days: (nominal, nominal),
+            hours: (hours_start, hours_end),
+            raw,
         }
     }
 }
@@ -258,83 +324,6 @@ pub(crate) enum Operation {
     },
 }
 
-/// Both stats and series use the same metric accumulator.
-#[derive(Default)]
-struct Metrics {
-    count: usize,
-    speed: Vec<f64>,
-    speed_estimated: bool,
-    ttft: Vec<f64>,
-}
-
-/// Minimum output tokens for a speed sample.
-const SPEED_MIN_OUTPUT_TOKENS: i64 = 100;
-/// Minimum share of the request duration spent after the first token for a speed sample.
-const SPEED_MIN_GENERATION_SHARE: f64 = 0.2;
-
-impl Metrics {
-    /// Count every row, with independent eligibility for speed and TTFT.
-    fn push(
-        &mut self,
-        output: Option<i64>,
-        duration: Option<f64>,
-        ttft: Option<f64>,
-        estimated: bool,
-    ) {
-        self.count += 1;
-        if let Some(ttft) = ttft {
-            self.ttft.push(ttft);
-            // Speed needs a real streaming window: at least 100 output tokens (a fixed end-of-stream
-            // tail dominates shorter answers) and generation taking at least a fifth of the request
-            // (otherwise the body arrived as one burst, e.g. after unstreamed thinking or a buffering gateway).
-            if let (Some(output), Some(duration)) = (output, duration)
-                && output >= SPEED_MIN_OUTPUT_TOKENS
-                && duration - ttft >= 50.0
-                && (duration - ttft) >= duration * SPEED_MIN_GENERATION_SHARE
-            {
-                let speed = output as f64 * 1000.0 / (duration - ttft);
-                if speed.is_finite() {
-                    self.speed.push(speed);
-                    self.speed_estimated |= estimated;
-                }
-            }
-        }
-    }
-
-    /// Produce wire metrics with separate eligible counts and explicit empty summaries.
-    fn finish(self) -> Value {
-        json!({
-            "count": self.count,
-            "speed_tokens_per_second": summary(self.speed),
-            "speed_estimated": self.speed_estimated,
-            "ttft_ms": summary(self.ttft),
-        })
-    }
-}
-
-/// Exact rank with linear interpolation at (n-1)p.
-fn summary(mut values: Vec<f64>) -> Value {
-    if values.is_empty() {
-        return json!({"count": 0, "mean": null, "median": null, "min": null,
-            "max": null, "p10": null, "p90": null});
-    }
-    values.sort_unstable_by(f64::total_cmp);
-    let last = values.len() - 1;
-    let percentile = |p: f64| {
-        let index = last as f64 * p;
-        let low = index.floor() as usize;
-        let high = index.ceil() as usize;
-        let fraction = index.fract();
-        values[low] + (values[high] - values[low]) * fraction
-    };
-    let count = values.len();
-    let mean = values.iter().enumerate().fold(0.0, |mean, (index, value)| {
-        mean + (value - mean) / (index + 1) as f64
-    });
-    json!({"count": count, "mean": mean, "median": percentile(0.5), "min": values[0],
-        "max": values[last], "p10": percentile(0.1), "p90": percentile(0.9)})
-}
-
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -342,7 +331,13 @@ fn summary(mut values: Vec<f64>) -> Value {
 )]
 mod tests {
     use super::*;
-    use crate::stats::{Checks, Counters, Rating, Tier, store};
+    use crate::stats::{
+        Checks, Counters, Rating, Tier,
+        codex::Pairing,
+        histogram::tests::{Rng, exact, relative},
+        normalize::{Batch, Sample},
+        store,
+    };
 
     /// Build a rating with only the fields a case varies.
     fn rating(id: &str, model: &str, verdict: Verdict, rounds: Option<u32>) -> Rating {
@@ -397,13 +392,11 @@ mod tests {
         write(rating("old", m, Verdict::Rejected, Some(9)), None, 8 * 24);
         // Rated work with no observed calls still appears, without speed data.
         write(rating("g1", "gpt-6", Verdict::Accepted, None), None, 1);
-        conn.execute(
-            "INSERT INTO samples (harness, request_digest, time_ns, provider, model, effort,
-                 output_tokens, duration_ms, ttft_ms)
-             VALUES ('claude-code', x'01', ?, 'anthropic', ?, 'high', 200, 1000.0, 200.0)",
-            params![now - HOUR_NS, m],
-        )
-        .expect("sample");
+        let mut batch = Batch {
+            samples: vec![sample(1, now - HOUR_NS, m, Some("high"))],
+            ..Batch::default()
+        };
+        store::insert(&mut conn, &mut Pairing::default(), &mut batch).expect("sample");
 
         let run = |group_by, model: Option<&str>| {
             read(
@@ -551,20 +544,476 @@ mod tests {
         assert_eq!(code(bad), "invalid_agent_id");
     }
 
-    /// Output, window and generation-share thresholds are inclusive; only eligible estimates flag a group.
+    /// A temporary database; SQLite NOFOLLOW rejects symlinked path components, as in some CI
+    /// temp roots.
+    fn database() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().expect("temp root"))
+            .expect("temp directory");
+        let conn = store::open(&dir.path().join("db")).expect("database");
+        (dir, conn)
+    }
+
+    /// One call with a controlled identity: 200 output tokens over 1 s with a 200 ms TTFT.
+    fn sample(id: u64, time_ns: i64, model: &str, effort: Option<&str>) -> Sample {
+        let mut digest = [0; 32];
+        digest[..8].copy_from_slice(&id.to_le_bytes());
+        Sample {
+            harness: "claude-code",
+            time_ns,
+            digest,
+            provider: "anthropic".into(),
+            model: model.into(),
+            effort: effort.map(str::to_owned),
+            tokens: [Some(10), Some(200), None, None, None, None],
+            reasoning_tokens: None,
+            duration_ms: Some(1000.0),
+            ttft_ms: Some(200.0),
+        }
+    }
+
+    /// Store samples through the writer's insert path.
+    fn insert(conn: &mut Connection, samples: Vec<Sample>) -> store::Stored {
+        let mut batch = Batch {
+            samples,
+            ..Batch::default()
+        };
+        store::insert(conn, &mut Pairing::default(), &mut batch).expect("insert")
+    }
+
+    /// A random call within `span` before `now`, over several keys; metrics are sometimes
+    /// missing. Speeds and TTFTs are dyadic so float sums do not depend on merge order.
+    fn random_sample(rng: &mut Rng, id: u64, now: i64, span: i64) -> Sample {
+        let models = ["m-a", "m-b", "m-c"];
+        let efforts = [None, Some("high"), Some("low")];
+        let time = now - rng.below(span as u64) as i64;
+        let mut sample = sample(
+            id,
+            time,
+            models[rng.below(3) as usize],
+            efforts[rng.below(3) as usize],
+        );
+        if rng.below(2) == 0 {
+            sample.harness = "codex";
+            sample.provider = "openai".into();
+        }
+        let ttft = (rng.below(4000) + 1) as f64;
+        let generation = [40.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0][rng.below(6) as usize];
+        sample.ttft_ms = (rng.below(10) != 0).then_some(ttft);
+        sample.duration_ms = (rng.below(10) != 0).then_some(ttft + generation);
+        let output = 100 * rng.below(60) as i64;
+        sample.tokens[1] = (rng.below(10) != 0).then_some(output);
+        sample
+    }
+
+    /// Distributions of the previous exact read path: every eligible raw value.
+    fn reference(samples: &[&Sample]) -> (Vec<f64>, Vec<f64>) {
+        let (mut speed, mut ttft) = (Vec::new(), Vec::new());
+        for sample in samples {
+            let Some(first) = sample.ttft_ms else {
+                continue;
+            };
+            ttft.push(first);
+            if let (Some(output), Some(duration)) = (sample.tokens[1], sample.duration_ms)
+                && output >= 100
+                && duration - first >= 50.0
+                && duration - first >= duration * 0.2
+            {
+                speed.push(output as f64 * 1000.0 / (duration - first));
+            }
+        }
+        (speed, ttft)
+    }
+
+    /// Exact count, min, max and mean; every percentile within 1% of the exact method.
+    fn assert_close(actual: &Value, values: &[f64]) {
+        assert_eq!(actual["count"], values.len(), "{actual}");
+        if values.is_empty() {
+            assert!(actual["median"].is_null() && actual["p95"].is_null());
+            return;
+        }
+        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert_eq!(actual["min"], min);
+        assert_eq!(actual["max"], max);
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        assert!(relative(actual["mean"].as_f64().expect("mean"), mean) < 1e-12);
+        for (field, p) in [("p10", 0.1), ("median", 0.5), ("p90", 0.9), ("p95", 0.95)] {
+            let error = relative(actual[field].as_f64().expect("quantile"), exact(values, p));
+            assert!(
+                error <= histogram::ALPHA + 1e-9,
+                "{field}: {error} {actual}"
+            );
+        }
+    }
+
+    /// Run one read at `now`.
+    fn run(conn: &Connection, operation: Operation, now: i64) -> Result<Value, Error> {
+        read(conn, operation, now, &Counters::default())
+    }
+
+    /// Model stats for one window and grouping.
+    fn stats(conn: &Connection, window: Window, group_by: Group, now: i64) -> Value {
+        run(
+            conn,
+            Operation::ModelStats {
+                window,
+                group_by,
+                model: None,
+            },
+            now,
+        )
+        .expect("model_stats")
+    }
+
+    /// The new read path matches the previous exact one on 24h for every grouping and series:
+    /// counts, min, max and mean exactly, percentiles within 1%; late, out-of-order and
+    /// replayed batches change nothing.
     #[test]
-    fn speed_thresholds_and_provenance() {
-        let mut metrics = Metrics::default();
-        metrics.push(Some(99), Some(1000.0), Some(100.0), true);
-        metrics.push(Some(100), Some(149.0), Some(100.0), true);
-        metrics.push(Some(100), Some(1000.0), Some(801.0), true);
-        metrics.push(Some(100), Some(1000.0), Some(800.0), false);
-        let result = metrics.finish();
-        assert_eq!(result["count"], 4);
-        assert_eq!(result["ttft_ms"]["count"], 4);
-        assert_eq!(result["speed_tokens_per_second"]["count"], 1);
-        assert_eq!(result["speed_tokens_per_second"]["mean"], 500.0);
-        assert_eq!(result["speed_estimated"], false);
+    fn rollup_reads_match_exact_reads() {
+        let (_dir, mut conn) = database();
+        let now = 100 * DAY_NS + 37 * 60_000_000_000 + 123;
+        let mut rng = Rng(42);
+        let mut samples: Vec<Sample> = (0..3000)
+            .map(|id| random_sample(&mut rng, id, now, 26 * HOUR_NS))
+            .collect();
+        // Both window edges are inclusive.
+        samples.push(sample(10_000, now - DAY_NS, "m-a", None));
+        samples.push(sample(10_001, now - DAY_NS - 1, "m-a", None));
+        samples.push(sample(10_002, now, "m-a", None));
+        // Insert in random batches, then replay one batch: rollups must not change.
+        let mut order: Vec<usize> = (0..samples.len()).collect();
+        for position in (1..order.len()).rev() {
+            order.swap(position, rng.below(position as u64 + 1) as usize);
+        }
+        let mut stored = 0;
+        for chunk in order.chunks(97) {
+            let batch = chunk.iter().map(|index| clone(&samples[*index])).collect();
+            stored += insert(&mut conn, batch).inserted;
+        }
+        assert_eq!(stored, samples.len());
+        let replay = insert(
+            &mut conn,
+            order[..97]
+                .iter()
+                .map(|index| clone(&samples[*index]))
+                .collect(),
+        );
+        assert_eq!(
+            (replay.inserted, replay.duplicate, replay.rollup_upserts),
+            (0, 97, 0)
+        );
+
+        let inside: Vec<&Sample> = samples
+            .iter()
+            .filter(|sample| (now - DAY_NS..=now).contains(&sample.time_ns))
+            .collect();
+        for group_by in [
+            Group::Model,
+            Group::ProviderModel,
+            Group::HarnessModel,
+            Group::ModelEffort,
+        ] {
+            let key = |sample: &Sample| match group_by {
+                Group::Model => json!({"model": sample.model}),
+                Group::ProviderModel => json!({"model": sample.model, "provider": sample.provider}),
+                Group::HarnessModel => json!({"model": sample.model, "harness": sample.harness}),
+                Group::ModelEffort => json!({"model": sample.model, "effort": sample.effort}),
+            };
+            let mut expected: BTreeMap<String, Vec<&Sample>> = BTreeMap::new();
+            for sample in &inside {
+                expected
+                    .entry(key(sample).to_string())
+                    .or_default()
+                    .push(sample);
+            }
+            let data = stats(&conn, Window::Day, group_by, now);
+            assert_eq!(data["percentile_method"], "log_buckets_1pct");
+            assert_eq!(data["window_start_unix_ns"], (now - DAY_NS).to_string());
+            let groups = data["groups"].as_array().expect("groups");
+            assert_eq!(groups.len(), expected.len());
+            for group in groups {
+                let members = &expected[&group["key"].to_string()];
+                let (speed, ttft) = reference(members);
+                assert_eq!(group["metrics"]["count"], members.len());
+                assert_close(&group["metrics"]["speed_tokens_per_second"], &speed);
+                assert_close(&group["metrics"]["ttft_ms"], &ttft);
+                assert_eq!(group["metrics"]["speed_estimated"], false);
+            }
+        }
+
+        for (bucket, width) in [(Bucket::Hour, HOUR_NS), (Bucket::Day, DAY_NS)] {
+            let series = run(
+                &conn,
+                Operation::ModelSeries {
+                    model: "m-b".into(),
+                    bucket,
+                    window: Window::Day,
+                },
+                now,
+            )
+            .expect("model_series");
+            let buckets = series["buckets"].as_array().expect("buckets");
+            let first = rollup::floor(now - DAY_NS, width);
+            assert_eq!(buckets[0]["start_unix_ns"], first.to_string());
+            for entry in buckets {
+                let start: i64 = entry["start_unix_ns"]
+                    .as_str()
+                    .and_then(|text| text.parse().ok())
+                    .expect("start");
+                let members: Vec<&Sample> = inside
+                    .iter()
+                    .copied()
+                    .filter(|sample| sample.model == "m-b")
+                    .filter(|sample| (start..start + width).contains(&sample.time_ns))
+                    .collect();
+                let (speed, ttft) = reference(&members);
+                assert_eq!(entry["metrics"]["count"], members.len());
+                assert_close(&entry["metrics"]["speed_tokens_per_second"], &speed);
+                assert_close(&entry["metrics"]["ttft_ms"], &ttft);
+            }
+        }
+        // 7d and 30d succeed for every grouping and cover every stored sample.
+        for window in [Window::Week, Window::Month] {
+            for group_by in [
+                Group::Model,
+                Group::ProviderModel,
+                Group::HarnessModel,
+                Group::ModelEffort,
+            ] {
+                let data = stats(&conn, window, group_by, now);
+                let total: u64 = data["groups"]
+                    .as_array()
+                    .expect("groups")
+                    .iter()
+                    .map(|group| group["metrics"]["count"].as_u64().expect("count"))
+                    .sum();
+                assert_eq!(total, samples.len() as u64);
+            }
+        }
+    }
+
+    /// Copy a sample, which is deliberately not `Clone` in production code.
+    fn clone(sample: &Sample) -> Sample {
+        Sample {
+            harness: sample.harness,
+            time_ns: sample.time_ns,
+            digest: sample.digest,
+            provider: sample.provider.clone(),
+            model: sample.model.clone(),
+            effort: sample.effort.clone(),
+            tokens: sample.tokens,
+            reasoning_tokens: sample.reasoning_tokens,
+            duration_ms: sample.duration_ms,
+            ttft_ms: sample.ttft_ms,
+        }
+    }
+
+    /// Read the calls of one rollup row, if present.
+    fn calls(conn: &Connection, table: &str, start: i64) -> Option<i64> {
+        conn.query_row(
+            &format!("SELECT sum(calls) FROM {table} WHERE start_ns = ?"),
+            [start],
+            |row| row.get(0),
+        )
+        .expect("rollup row")
+    }
+
+    /// A three-day-old sample updates its hour and day exactly once; its replay adds nothing.
+    #[test]
+    fn late_sample_counts_once() {
+        let (_dir, mut conn) = database();
+        let now = 100 * DAY_NS + HOUR_NS / 2;
+        assert_eq!(
+            insert(&mut conn, vec![sample(1, now - 60_000_000_000, "m", None)]).inserted,
+            1
+        );
+        let late = now - 3 * DAY_NS + 5;
+        let first = insert(&mut conn, vec![sample(2, late, "m", None)]);
+        assert_eq!((first.inserted, first.rollup_upserts), (1, 2));
+        let replay = insert(&mut conn, vec![sample(2, late, "m", None)]);
+        assert_eq!(
+            (replay.inserted, replay.duplicate, replay.rollup_upserts),
+            (0, 1, 0)
+        );
+        assert_eq!(
+            calls(&conn, "rollup_hour", rollup::floor(late, HOUR_NS)),
+            Some(1)
+        );
+        assert_eq!(
+            calls(&conn, "rollup_day", rollup::floor(late, DAY_NS)),
+            Some(1)
+        );
+        let data = stats(&conn, Window::Week, Group::Model, now);
+        assert_eq!(data["groups"][0]["metrics"]["count"], 2);
+        assert_eq!(data["groups"][0]["metrics"]["ttft_ms"]["p95"], 200.0);
+        assert_eq!(
+            stats(&conn, Window::Day, Group::Model, now)["groups"][0]["metrics"]["count"],
+            1
+        );
+    }
+
+    /// Every rollup row of both tables, in key order, as comparable text.
+    fn dump(conn: &Connection) -> Vec<String> {
+        let mut out = Vec::new();
+        for table in ["rollup_hour", "rollup_day"] {
+            let mut statement = conn
+                .prepare(&format!(
+                    "SELECT * FROM {table} ORDER BY start_ns, harness, provider, model, effort"
+                ))
+                .expect("dump");
+            let mut rows = statement.query([]).expect("rows");
+            while let Some(row) = rows.next().expect("row") {
+                let columns: Vec<String> = (0..22)
+                    .map(|at| format!("{:?}", row.get_ref(at).expect("column")))
+                    .collect();
+                out.push(format!("{table}:{}", columns.join(",")));
+            }
+        }
+        out
+    }
+
+    /// Backfill from raw samples reproduces the insert-time rollups exactly and can be repeated.
+    #[test]
+    fn backfill_matches_insert_and_is_idempotent() {
+        let (_live_dir, mut live) = database();
+        let (_legacy_dir, mut legacy) = database();
+        let now = 200 * DAY_NS + 3 * HOUR_NS;
+        let mut rng = Rng(9);
+        let samples: Vec<Sample> = (0..800)
+            .map(|id| random_sample(&mut rng, id, now, 5 * DAY_NS))
+            .collect();
+        for chunk in samples.chunks(53) {
+            insert(&mut live, chunk.iter().map(clone).collect());
+            insert(&mut legacy, chunk.iter().map(clone).collect());
+        }
+        let expected = dump(&live);
+        assert!(expected.len() > 50);
+        // The previous version stored raw samples only.
+        let wipe = |conn: &Connection| {
+            conn.execute_batch(
+                "DELETE FROM rollup_hour; DELETE FROM rollup_day; DELETE FROM meta;",
+            )
+            .expect("wipe rollups");
+        };
+        wipe(&legacy);
+        let days = rollup::backfill(&mut legacy).expect("backfill");
+        assert!((5..=6).contains(&days), "{days}");
+        assert_eq!(dump(&legacy), expected);
+        // The stored definition makes a later start a no-op; a forced repeat changes nothing.
+        assert_eq!(rollup::backfill(&mut legacy).expect("repeat"), 0);
+        legacy.execute("DELETE FROM meta", []).expect("forget");
+        assert_eq!(rollup::backfill(&mut legacy).expect("forced"), days);
+        assert_eq!(dump(&legacy), expected);
+        // Provenance comes from the raw rows.
+        wipe(&legacy);
+        legacy
+            .execute("UPDATE samples SET duration_source = 'estimated'", [])
+            .expect("estimated");
+        rollup::backfill(&mut legacy).expect("backfill estimated");
+        let data = stats(&legacy, Window::Week, Group::Model, now);
+        assert_eq!(data["groups"][0]["metrics"]["speed_estimated"], true);
+        // An empty database records the definition without work.
+        let (_empty_dir, mut empty) = database();
+        assert_eq!(rollup::backfill(&mut empty).expect("empty"), 0);
+    }
+
+    /// Windows longer than raw retention use daily rollups from the first whole UTC day, keep
+    /// counts exact after raw samples and hourly rollups expire, and refuse hourly series.
+    #[test]
+    fn daily_rollups_serve_long_windows() {
+        let (_dir, mut conn) = database();
+        let now = 500 * DAY_NS + 5 * HOUR_NS + 7;
+        let ages = [
+            40 * DAY_NS,
+            10 * DAY_NS,
+            60_000_000_000,
+            88 * DAY_NS,
+            89 * DAY_NS + 22 * HOUR_NS,
+            RETENTION_NS,
+        ];
+        let batch = ages
+            .iter()
+            .enumerate()
+            .map(|(id, age)| sample(id as u64, now - age, "m", None))
+            .collect();
+        insert(&mut conn, batch);
+        while store::expire(&conn, now).expect("expire") != (0, 0) {}
+        let raw: i64 = conn
+            .query_row("SELECT count(*) FROM samples", [], |row| row.get(0))
+            .expect("raw");
+        assert_eq!(raw, 3);
+        let oldest_hour: i64 = conn
+            .query_row("SELECT min(start_ns) FROM rollup_hour", [], |row| {
+                row.get(0)
+            })
+            .expect("hours");
+        assert_eq!(oldest_hour, rollup::floor(now - RETENTION_NS, HOUR_NS));
+        let count = |window| {
+            stats(&conn, window, Group::Model, now)["groups"][0]["metrics"]["count"].clone()
+        };
+        assert_eq!(count(Window::Month), 3);
+        assert_eq!(count(Window::Quarter), 5);
+        assert_eq!(count(Window::Year), 6);
+        let quarter = stats(&conn, Window::Quarter, Group::Model, now);
+        let start = rollup::ceil(now - 90 * DAY_NS, DAY_NS);
+        assert_eq!(quarter["window_start_unix_ns"], start.to_string());
+        let series = |bucket| {
+            run(
+                &conn,
+                Operation::ModelSeries {
+                    model: "m".into(),
+                    bucket,
+                    window: Window::Quarter,
+                },
+                now,
+            )
+        };
+        let days = series(Bucket::Day).expect("daily series");
+        let buckets = days["buckets"].as_array().expect("buckets");
+        assert_eq!(buckets[0]["start_unix_ns"], start.to_string());
+        let total: u64 = buckets
+            .iter()
+            .map(|bucket| bucket["metrics"]["count"].as_u64().expect("count"))
+            .sum();
+        assert_eq!(total, 5);
+        assert!(matches!(series(Bucket::Hour), Err(Error("invalid_bucket"))));
+        // Daily rows expire once their whole day is more than 400 days old.
+        let later = now + 401 * DAY_NS;
+        while store::expire(&conn, later).expect("expire") != (0, 0) {}
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM rollup_day", [], |row| row.get(0))
+            .expect("days");
+        assert_eq!(left, 0);
+    }
+
+    /// Windows split into non-overlapping daily, hourly and raw parts.
+    #[test]
+    fn window_sources() {
+        let now = 100 * DAY_NS + 90 * 60_000_000_000;
+        let day = Sources::new(Window::Day, now);
+        assert_eq!(day.start, now - DAY_NS);
+        assert_eq!(day.days.0, day.days.1);
+        assert_eq!(
+            day.hours,
+            (99 * DAY_NS + 2 * HOUR_NS, 100 * DAY_NS + HOUR_NS)
+        );
+        assert_eq!(
+            day.raw,
+            [
+                (now - DAY_NS, 99 * DAY_NS + 2 * HOUR_NS - 1),
+                (100 * DAY_NS + HOUR_NS, now)
+            ]
+        );
+        let aligned = Sources::new(Window::Week, 100 * DAY_NS);
+        assert_eq!(aligned.raw, [(100 * DAY_NS, 100 * DAY_NS)]);
+        assert_eq!(aligned.hours, (93 * DAY_NS, 100 * DAY_NS));
+        let year = Sources::new(Window::Year, now);
+        assert_eq!(
+            year.start,
+            now - 365 * DAY_NS + DAY_NS - 90 * 60_000_000_000
+        );
+        assert_eq!(year.days, (year.start, 71 * DAY_NS));
+        assert_eq!(year.hours, (71 * DAY_NS, 100 * DAY_NS + HOUR_NS));
     }
 }
 
@@ -700,68 +1149,78 @@ pub(super) fn read(
     if model.is_some_and(|model| !super::normalize::label(model)) {
         return Err(Error("invalid_model"));
     }
-    let sql = if model.is_some() {
-        "SELECT time_ns, model, provider, effort, output_tokens, duration_ms, ttft_ms,
-                harness, duration_source IS 'estimated'
-         FROM samples WHERE time_ns BETWEEN ?1 AND ?2 AND model = ?4 LIMIT ?3"
-    } else {
-        "SELECT time_ns, model, provider, effort, output_tokens, duration_ms, ttft_ms,
-                harness, duration_source IS 'estimated'
-         FROM samples WHERE time_ns BETWEEN ?1 AND ?2 LIMIT ?3"
+    let sources = Sources::new(window, now);
+    let start = sources.start;
+    // Hourly series detail exists only inside raw retention; the response would also be too large.
+    if bucket == Some(HOUR_NS) && sources.days.0 < sources.days.1 {
+        return Err(Error("invalid_bucket"));
+    }
+    let mut accumulator = match operation {
+        Operation::ModelStats { group_by, .. } => Accumulator::Groups(group_by, BTreeMap::new()),
+        _ => Accumulator::Points(bucket.ok_or(Error("invalid_request"))?, BTreeMap::new()),
     };
-    let mut statement = conn.prepare(sql)?;
-    let start = now - window.nanos();
-    let limit = (MAX_ROWS + 1) as i64;
-    let mut rows = if let Some(model) = model {
-        statement.query(params![start, now, limit, model])?
-    } else {
-        statement.query(params![start, now, limit])?
-    };
-    let mut groups: BTreeMap<Key, Metrics> = BTreeMap::new();
-    let mut points: BTreeMap<i64, Metrics> = BTreeMap::new();
+
+    // Partial hours come from raw samples, folded into the same histograms as the rollups.
+    let mut statement = conn.prepare(
+        "SELECT time_ns, harness, provider, model, effort, output_tokens, duration_ms, ttft_ms,
+                duration_source IS 'estimated'
+         FROM samples WHERE time_ns BETWEEN ?1 AND ?2 AND (?4 IS NULL OR model = ?4) LIMIT ?3",
+    )?;
+    let mut raw = Pending::default();
     let mut count = 0;
-    while let Some(row) = rows.next()? {
-        count += 1;
-        if count > MAX_ROWS {
-            return Err(Error("query_too_large"));
-        }
-        let metrics = match operation {
-            Operation::ModelStats { group_by, .. } => {
-                let key = Key {
-                    model: row.get(1)?,
-                    provider: match group_by {
-                        Group::ProviderModel => Some(row.get(2)?),
-                        _ => None,
-                    },
-                    effort: match group_by {
-                        Group::ModelEffort => Some(row.get(3)?),
-                        _ => None,
-                    },
-                    harness: match group_by {
-                        Group::HarnessModel => Some(row.get(7)?),
-                        _ => None,
-                    },
-                };
-                groups.entry(key).or_default()
+    for (from, to) in &sources.raw {
+        let mut rows = statement.query(params![from, to, (MAX_ROWS + 1) as i64, model])?;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            if count > MAX_ROWS {
+                return Err(Error("query_too_large"));
             }
-            Operation::ModelSeries { .. } => {
-                let time: i64 = row.get(0)?;
-                let width = bucket.ok_or(Error("invalid_request"))?;
-                points.entry(time.div_euclid(width) * width).or_default()
-            }
-            Operation::Status | Operation::RateResult(_) | Operation::Ratings { .. } => {
-                return Err(Error("invalid_request"));
-            }
-        };
-        metrics.push(row.get(4)?, row.get(5)?, row.get(6)?, row.get(8)?);
-        if groups.len() > MAX_GROUPS {
-            return Err(Error("query_too_large"));
+            let key = rollup::Key {
+                harness: row.get(1)?,
+                provider: row.get(2)?,
+                model: row.get(3)?,
+                effort: row.get(4)?,
+            };
+            let tokens = [None, row.get(5)?, None, None, None];
+            raw.add(
+                row.get(0)?,
+                key,
+                tokens,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+            );
         }
     }
+    for ((hour, key), agg) in raw.into_rows() {
+        accumulator.add(hour, &key, &agg)?;
+    }
+    let mut visit = |start: i64, key: rollup::Key, agg: Agg| accumulator.add(start, &key, &agg);
+    let days = rollup::scan(
+        conn,
+        Table::Day,
+        sources.days,
+        model,
+        MAX_ROLLUP_ROWS,
+        &mut visit,
+    )?;
+    rollup::scan(
+        conn,
+        Table::Hour,
+        sources.hours,
+        model,
+        MAX_ROLLUP_ROWS - days,
+        &mut visit,
+    )?;
 
-    Ok(match operation {
-        Operation::ModelStats { group_by, .. } => {
-            let mut ratings = rate_groups(conn, group_by, model, start, now)?;
+    let common = |mut data: Value| {
+        data["window_start_unix_ns"] = json!(start.to_string());
+        data["percentile_method"] = json!(histogram::METHOD);
+        data
+    };
+    Ok(match (&operation, accumulator) {
+        (Operation::ModelStats { group_by, .. }, Accumulator::Groups(_, groups)) => {
+            let mut ratings = rate_groups(conn, *group_by, model, start, now)?;
             let mut keyed: Vec<_> = groups
                 .into_iter()
                 .map(|(key, metrics)| {
@@ -773,7 +1232,7 @@ pub(super) fn read(
             keyed.extend(
                 ratings
                     .into_iter()
-                    .map(|(key, rated)| (key, Metrics::default(), Some(rated))),
+                    .map(|(key, rated)| (key, Agg::default(), Some(rated))),
             );
             if keyed.len() > MAX_GROUPS {
                 return Err(Error("query_too_large"));
@@ -789,27 +1248,62 @@ pub(super) fn read(
                     group
                 })
                 .collect();
-            json!({"window": window, "group_by": group_by, "groups": groups})
+            common(json!({"window": window, "group_by": group_by, "groups": groups}))
         }
-        Operation::ModelSeries {
-            model,
-            bucket: width,
-            ..
-        } => {
-            let width_ns = bucket.ok_or(Error("invalid_request"))?;
+        (
+            Operation::ModelSeries {
+                model,
+                bucket: width,
+                ..
+            },
+            Accumulator::Points(width_ns, mut points),
+        ) => {
             let mut buckets = Vec::new();
-            let mut time = start.div_euclid(width_ns) * width_ns;
+            let mut time = rollup::floor(start, width_ns);
             while time <= now {
                 let metrics = points.remove(&time).unwrap_or_default().finish();
                 buckets.push(json!({"start_unix_ns": time.to_string(), "metrics": metrics}));
                 time += width_ns;
             }
-            json!({"window": window, "model": model, "bucket": width, "buckets": buckets})
+            common(json!({"window": window, "model": model, "bucket": width, "buckets": buckets}))
         }
-        Operation::Status | Operation::RateResult(_) | Operation::Ratings { .. } => {
-            return Err(Error("invalid_request"));
-        }
+        _ => return Err(Error("invalid_request")),
     })
+}
+
+/// Aggregates keyed by the requested group or by series bucket start.
+enum Accumulator {
+    Groups(Group, BTreeMap<Key, Agg>),
+    Points(i64, BTreeMap<i64, Agg>),
+}
+
+impl Accumulator {
+    /// Merge the calls of one rollup row, or of one hour's raw samples, into their group or bucket.
+    fn add(&mut self, start: i64, key: &rollup::Key, agg: &Agg) -> Result<(), Error> {
+        match self {
+            Self::Groups(group_by, groups) => {
+                let group_by = *group_by;
+                let key = Key {
+                    model: key.model.clone(),
+                    provider: matches!(group_by, Group::ProviderModel)
+                        .then(|| key.provider.clone()),
+                    effort: matches!(group_by, Group::ModelEffort).then(|| key.effort.clone()),
+                    harness: matches!(group_by, Group::HarnessModel).then(|| key.harness.clone()),
+                };
+                groups.entry(key).or_default().merge(agg);
+                if groups.len() > MAX_GROUPS {
+                    return Err(Error("query_too_large"));
+                }
+            }
+            Self::Points(width, points) => {
+                points
+                    .entry(rollup::floor(start, *width))
+                    .or_default()
+                    .merge(agg);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Aggregate ratings changed inside the window into the same group keys as the samples.
