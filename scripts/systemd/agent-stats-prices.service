@@ -5,7 +5,8 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-DynamicUser=yes
+User=agent-stats
+Group=agent-stats-read
 StateDirectory=agent-stats-prices
 StateDirectoryMode=0755
 UMask=0022
