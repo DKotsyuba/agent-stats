@@ -358,6 +358,19 @@ fn print_json(value: impl serde::Serialize) -> ExitCode {
         }
     }
 }
+/// Highest on-disk state schema supported by this release; the family profile is `state = "local"`.
+const CURRENT_STATE_SCHEMA: u32 = 1;
+/// Delivery identity of this executable. The bundle must match the product and the target this
+/// binary was built for; a missing lock is never recreated without an explicit recovery decision.
+fn install_options() -> agent_mcp_delivery::InstallOptions<'static> {
+    agent_mcp_delivery::InstallOptions {
+        product: env!("CARGO_PKG_NAME"),
+        target: env!("TARGET"),
+        current_state_schema: CURRENT_STATE_SCHEMA,
+        respect_executable_umask: false,
+        recreate_missing_lock: false,
+    }
+}
 /// Release qualification recorded in the embedded family manifest, so
 /// `doctor` and `get_status` report the same value the release tooling reads.
 /// An unreadable manifest fails closed to `not_verified`.
@@ -525,7 +538,7 @@ async fn main() -> ExitCode {
             bundle,
             home,
             bin_dir,
-        } => match family_delivery::install(&bundle, &home, &bin_dir) {
+        } => match agent_mcp_delivery::install(&bundle, &home, &bin_dir, install_options()) {
             Ok(m) => print_json(m),
             Err(e) => {
                 eprintln!("install: {e}");
@@ -539,7 +552,7 @@ async fn main() -> ExitCode {
                     home,
                     bin_dir,
                 },
-        } => match family_delivery::use_version(&home, &bin_dir, &version) {
+        } => match agent_mcp_delivery::use_version(&home, &bin_dir, &version, install_options()) {
             Ok(m) => print_json(m),
             Err(e) => {
                 eprintln!("activate: {e}");

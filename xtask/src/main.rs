@@ -3,8 +3,8 @@
 mod release;
 mod upgrade;
 
+use agent_mcp_delivery::{Manifest, Result};
 use clap::{Parser, Subcommand};
-use family_delivery::{Manifest, Result};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,6 +21,17 @@ use std::time::{Duration, Instant};
 struct Cli {
     #[command(subcommand)]
     command: Task,
+}
+/// Highest on-disk state schema supported by the product; mirrors `src/main.rs`
+/// because the family profile is `state = "local"`.
+const CURRENT_STATE_SCHEMA: u32 = 1;
+/// Schema stamped into a manifest and used as the product's verification ceiling.
+pub(crate) fn state_schema(family: &toml::Value) -> Result<u32> {
+    match family["profiles"]["state"].as_str() {
+        Some("local") => Ok(CURRENT_STATE_SCHEMA),
+        Some("none") => Ok(0),
+        other => Err(format!("unsupported state profile for packaging: {other:?}").into()),
+    }
 }
 #[derive(Subcommand)]
 enum Task {
@@ -545,8 +556,24 @@ impl Project {
                 run(&self.root, "cargo", &args)?;
             }
         }
-        // nextest runs each test in its own process; doctests need cargo's runner.
+        // nextest runs each test in its own process; doctests need cargo's runner, and cargo
+        // refuses `--doc --workspace` when no workspace member has a library target.
         let scratch = TestScratch::create();
+        let has_library = serde_json::from_slice::<serde_json::Value>(&capture(
+            &self.root,
+            "cargo",
+            &["metadata", "--frozen", "--no-deps", "--format-version", "1"],
+            120,
+        )?)?
+        .pointer("/packages")
+        .and_then(|packages| packages.as_array())
+        .is_some_and(|packages| {
+            packages.iter().any(|package| {
+                package["targets"]
+                    .as_array()
+                    .is_some_and(|targets| targets.iter().any(|t| t["kind"] == "lib"))
+            })
+        });
         for args in [
             vec![
                 "nextest",
@@ -573,7 +600,9 @@ impl Project {
                 "--no-fail-fast",
             ],
         ] {
-            if self.has_features || args.contains(&"--all-features") {
+            if (self.has_features || args.contains(&"--all-features"))
+                && (has_library || !args.contains(&"--doc"))
+            {
                 scratch.cargo(&self.root, &args)?;
             }
         }
@@ -720,7 +749,7 @@ impl Project {
             .ok_or("host target missing")?
             .to_owned();
         let state_schema = match self.family["profiles"]["state"].as_str() {
-            Some("local") => family_delivery::CURRENT_STATE_SCHEMA,
+            Some("local") => CURRENT_STATE_SCHEMA,
             Some("none") => 0,
             other => {
                 return Err(format!("unsupported state profile for packaging: {other:?}").into());
@@ -750,7 +779,7 @@ impl Project {
                 .ok()
                 .and_then(|s| s.parse().ok()),
         };
-        family_delivery::package(&self.binary(true), &output, manifest)?;
+        agent_mcp_delivery::package(&self.binary(true), &output, manifest, state_schema)?;
         println!("{}", output.display());
         Ok(output)
     }
@@ -812,7 +841,15 @@ fn main_result() -> Result<()> {
             "delivery" => run(
                 &project.root,
                 "cargo",
-                &["test", "--frozen", "-p", "family-delivery"],
+                &[
+                    "test",
+                    "--frozen",
+                    "-p",
+                    &project.name,
+                    "--test",
+                    "it",
+                    "delivery::",
+                ],
             ),
             "protocol" => run(
                 &project.root,
@@ -835,7 +872,10 @@ fn main_result() -> Result<()> {
         } => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&family_delivery::verify(&directory)?)?
+                serde_json::to_string_pretty(&agent_mcp_delivery::verify(
+                    &directory,
+                    state_schema(&project.family)?,
+                )?)?
             );
             Ok(())
         }

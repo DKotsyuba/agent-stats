@@ -1,7 +1,7 @@
 //! Explicit release operations. Local preparation never commits, tags or pushes.
 use crate::{Project, Result, capture, json, run, text};
+use agent_mcp_delivery::{Manifest, verify};
 use clap::Subcommand;
-use family_delivery::{Manifest, verify};
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
@@ -126,7 +126,8 @@ fn prepare(project: &Project, version: &str, apply: bool) -> Result<()> {
 }
 fn publish(project: &Project, directory: PathBuf) -> Result<()> {
     let directory = fs::canonicalize(directory)?;
-    let m = verify(&directory)?;
+    let schema = crate::state_schema(&project.family)?;
+    let m = verify(&directory, schema)?;
     let tag = format!("v{}", m.version);
     let repo = project.family["repository"]
         .as_str()
@@ -206,7 +207,7 @@ fn publish(project: &Project, directory: PathBuf) -> Result<()> {
             return Err("supply-chain or shipped-binary acceptance failed".into());
         }
     }
-    if verify(&directory)? != m {
+    if verify(&directory, schema)? != m {
         return Err("payload changed after acceptance".into());
     }
     let changelog = fs::read_to_string(project.root.join("CHANGELOG.md"))?;
@@ -232,7 +233,10 @@ fn publish(project: &Project, directory: PathBuf) -> Result<()> {
         ("release-manifest.json", &manifest),
         ("install.sh", &installer),
     ] {
-        sums.push_str(&format!("{}  {name}\n", family_delivery::digest(file)?.1));
+        sums.push_str(&format!(
+            "{}  {name}\n",
+            agent_mcp_delivery::digest(file)?.1
+        ));
     }
     fs::write(&sums_path, sums)?;
     // Existing releases (including drafts) cause create to fail. No --clobber path exists.
@@ -278,7 +282,7 @@ fn publish(project: &Project, directory: PathBuf) -> Result<()> {
             "release-manifest.json",
         ],
     )?;
-    if verify(&verify_dir)? != m {
+    if verify(&verify_dir, schema)? != m {
         return Err("uploaded payload differs; draft left unpublished".into());
     }
     let bootstrap_dir = project
@@ -403,7 +407,8 @@ fn wait(
             remaining()?,
         )?;
         let m: Manifest = serde_json::from_slice(&bytes)?;
-        m.validate()?;
+        let schema = crate::state_schema(&project.family)?;
+        m.validate(schema)?;
         if m.source_commit != commit || format!("v{}", m.version) != tag {
             return Err("release manifest identity mismatch".into());
         }
@@ -494,7 +499,7 @@ fn wait(
             ],
             remaining()?,
         )?;
-        if verify(&dir)? != m {
+        if verify(&dir, schema)? != m {
             return Err("downloaded bytes differ from observed manifest".into());
         }
         let event = json!({"schema_version":1,"status":"published","repo":repo,"tag":tag,"commit":commit,"run_id":run_id,"run_attempt":m.run_attempt,"verified_assets":[m.binary,"release-manifest.json"],"artifact_integrity":"verified","provenance_verification":"not_performed","installed":false,"agent_awakened":false});

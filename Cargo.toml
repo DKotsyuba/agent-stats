@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/family-delivery", "xtask"]
+members = ["xtask"]
 default-members = ["."]
 resolver = "3"
 
@@ -24,6 +24,8 @@ semver = "1"
 tempfile = "3"
 # Pinned by commit; tag presentation-v0.1.0.
 agent-mcp-presentation = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "bab67012f88415827031f34c1d8fac1ebb94f0f8" }
+# Pinned by commit; tag delivery-v0.1.0.
+agent-mcp-delivery = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "1da2084b9e8373e75789ce4d535f0188d0f8112c" }
 
 [package]
 name = "agent-stats"
@@ -37,7 +39,7 @@ autotests = false
 [dependencies]
 clap.workspace = true
 agent-mcp-presentation.workspace = true
-family-delivery = { path = "crates/family-delivery" }
+agent-mcp-delivery.workspace = true
 rmcp.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
