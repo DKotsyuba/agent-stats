@@ -8,3 +8,7 @@ mod protocol;
 #[cfg(unix)]
 #[path = "../stats.rs"]
 mod stats;
+
+#[cfg(unix)]
+#[path = "../delivery.rs"]
+mod delivery;

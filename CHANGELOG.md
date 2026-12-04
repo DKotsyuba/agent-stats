@@ -20,6 +20,7 @@
 
 - MCP text presentation now comes from the shared library `agent-mcp-presentation`
   (github.com/DKotsyuba/agent-mcp-libs, pinned by commit) instead of the private `crates/mcp-presentation` copy; rendered output is unchanged.
+- Local delivery now comes from the shared library `agent-mcp-delivery` (same source, pinned by commit) instead of the private `crates/family-delivery` copy; `self-install` and `releases use` require a bundle for this product and the running binary's target, and a missing `install.lock` is no longer recreated (see README "Local delivery").
 
 ## 0.5.0
 

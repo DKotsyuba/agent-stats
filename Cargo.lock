@@ -3,6 +3,18 @@
 version = 4
 
 [[package]]
+name = "agent-mcp-delivery"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=1da2084b9e8373e75789ce4d535f0188d0f8112c#1da2084b9e8373e75789ce4d535f0188d0f8112c"
+dependencies = [
+ "fs2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "agent-mcp-presentation"
 version = "0.1.0"
 source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=bab67012f88415827031f34c1d8fac1ebb94f0f8#bab67012f88415827031f34c1d8fac1ebb94f0f8"
@@ -16,9 +28,9 @@ dependencies = [
 name = "agent-stats"
 version = "0.5.1"
 dependencies = [
+ "agent-mcp-delivery",
  "agent-mcp-presentation",
  "clap",
- "family-delivery",
  "fs2",
  "http-body-util",
  "hyper",
@@ -326,17 +338,6 @@ name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
-
-[[package]]
-name = "family-delivery"
-version = "0.5.1"
-dependencies = [
- "fs2",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
-]
 
 [[package]]
 name = "fastrand"
@@ -1589,8 +1590,8 @@ dependencies = [
 name = "xtask"
 version = "0.5.1"
 dependencies = [
+ "agent-mcp-delivery",
  "clap",
- "family-delivery",
  "semver",
  "serde",
  "serde_json",

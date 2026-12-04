@@ -102,7 +102,20 @@ cargo xtask package verify dist/agent-stats-0.1.0-aarch64-apple-darwin
 The bundle executable accepts `self-install --bundle PATH --home ABS_PATH --bin-dir ABS_PATH`.
 Create the bin directory explicitly. Installation preserves immutable versions, never restarts
 services and does not edit MCP host configuration. `releases use VERSION` verifies and selects
-a retained compatible version. Binary rollback preserves the service database and credentials. The installer preserves user data. The service expires raw samples and hourly rollups after 30 days, daily rollups after 400 days. Task records and ratings are folded into daily aggregates after 30 days, which are kept 400 days; quota polls are kept 30 days and quota cycles 400 days. Rollups are built from the raw samples when 0.4.0 first starts; a later downgrade and re-upgrade needs the `meta` row `rollup_definition` deleted so they are rebuilt.
+a retained compatible version. The bundle must name this product and the target the running
+binary was built for. `cargo xtask test delivery` runs the consumer-owned delivery tests.
+Existing installations laid out by the earlier installer keep upgrading and rolling back. Their
+stricter preconditions and the recovery steps:
+- `home`, `home/standalone` and `home/standalone/releases` must be owned by the installer and have
+  exactly mode 0700. After stopping other installers, run `chmod 700` on a directory that differs.
+- `standalone/install.lock` must be a regular file readable and writable by the installer (0644
+  from the old installer is accepted). A missing lock blocks install and rollback; once no
+  installer can hold the old lock, create it exclusively: `set -C; umask 077; : > home/standalone/install.lock`.
+- A missing `standalone/current` blocks rollback and every upgrade of a non-empty release list.
+  Restore it from deployment records (`ln -sfn releases/VERSION home/standalone/current`) after
+  confirming that release's product, target and schema.
+- A retained executable must keep owner read and execute bits; `self-install` writes new ones as exactly 0755.
+Binary rollback preserves the service database and credentials. The installer preserves user data. The service expires raw samples and hourly rollups after 30 days, daily rollups after 400 days. Task records and ratings are folded into daily aggregates after 30 days, which are kept 400 days; quota polls are kept 30 days and quota cycles 400 days. Rollups are built from the raw samples when 0.4.0 first starts; a later downgrade and re-upgrade needs the `meta` row `rollup_definition` deleted so they are rebuilt.
 
 CI restores Cargo dependency builds and a versioned cargo-deny tool cache. Successful
 main check jobs warm the check cache; an independent main-only package job warms
