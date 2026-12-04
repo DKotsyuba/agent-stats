@@ -3,8 +3,8 @@ mod response;
 #[cfg(unix)]
 mod stats;
 mod tools;
+use agent_mcp_presentation::Renderer;
 use clap::{Parser, Subcommand};
-use mcp_presentation::Renderer;
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext,
 };

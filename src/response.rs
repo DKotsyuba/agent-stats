@@ -16,7 +16,7 @@ impl Templates {
         env.set_keep_trailing_newline(true);
         env.set_fuel(Some(50_000));
         env.set_recursion_limit(16);
-        env.set_formatter(mcp_presentation::json_bool_formatter);
+        env.set_formatter(agent_mcp_presentation::json_bool_formatter);
         for (name, source) in entries {
             env.add_template(name, source)
                 .map_err(|_| "template_invalid")?;

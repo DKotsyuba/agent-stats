@@ -16,6 +16,11 @@
   and `api_value_cycles` (API dollars of the well-covered finished cycles per consumed quota
   fraction, divided by the window's plan price) and a `plans` list.
 
+### Changed
+
+- MCP text presentation now comes from the shared library `agent-mcp-presentation`
+  (github.com/DKotsyuba/agent-mcp-libs, pinned by commit) instead of the private `crates/mcp-presentation` copy; rendered output is unchanged.
+
 ## 0.5.0
 
 ### Added

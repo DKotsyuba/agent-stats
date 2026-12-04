@@ -1,6 +1,6 @@
 //! Authoritative Rust tool registry. JSON discovery is an exported snapshot, not a second source.
 use crate::response::Templates;
-use mcp_presentation::Renderer;
+use agent_mcp_presentation::Renderer;
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Value, json};
 #[path = "model_stats.rs"]
