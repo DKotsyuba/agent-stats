@@ -807,7 +807,7 @@ fn main_result() -> Result<()> {
             "presentation" => run(
                 &project.root,
                 "cargo",
-                &["test", "--frozen", "-p", "mcp-presentation"],
+                &["test", "--frozen", "-p", "agent-mcp-presentation"],
             ),
             "delivery" => run(
                 &project.root,
