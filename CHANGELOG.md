@@ -21,6 +21,15 @@
 - MCP text presentation now comes from the shared library `agent-mcp-presentation`
   (github.com/DKotsyuba/agent-mcp-libs, pinned by commit) instead of the private `crates/mcp-presentation` copy; rendered output is unchanged.
 - Local delivery now comes from the shared library `agent-mcp-delivery` (same source, pinned by commit) instead of the private `crates/family-delivery` copy; `self-install` and `releases use` require a bundle for this product and the running binary's target, and a missing `install.lock` is no longer recreated (see README "Local delivery").
+- `cargo xtask` takes workspace discovery, helper commands, managed-tree checks, test scratch
+  and release text helpers from the shared library `agent-mcp-xtask` (same source, pinned by
+  commit). Commands and their output are unchanged. Helper environment and test scratch follow
+  the shared policy: non-`gh` helpers also drop the Actions token and command-file variables,
+  and test scratch directories are named `xtask-<pid>-<pidns>-<hex>`; older
+  `xtask-<pid>-<nanos>` directories are no longer swept.
+- The service takes bounded file reads, the effective-UID lookup and the socket-parent
+  directory check from the shared library `agent-mcp-fs` (same source, pinned by commit). The
+  state-directory policy stays local because it keeps accepting special mode bits.
 
 ## 0.5.0
 

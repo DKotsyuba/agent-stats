@@ -26,6 +26,10 @@ tempfile = "3"
 agent-mcp-presentation = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "bab67012f88415827031f34c1d8fac1ebb94f0f8" }
 # Pinned by commit; tag delivery-v0.1.0.
 agent-mcp-delivery = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "1da2084b9e8373e75789ce4d535f0188d0f8112c" }
+# Pinned by commit; tag xtask-v0.1.0.
+agent-mcp-xtask = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "cdb7d3a157498562b8256f020305234512824e76" }
+# Pinned by commit; tag fs-v0.1.0.
+agent-mcp-fs = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "6812de73119afb8640e6bd9d215d0352aaa1331d" }
 
 [package]
 name = "agent-stats"
@@ -40,6 +44,7 @@ autotests = false
 clap.workspace = true
 agent-mcp-presentation.workspace = true
 agent-mcp-delivery.workspace = true
+agent-mcp-fs.workspace = true
 rmcp.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

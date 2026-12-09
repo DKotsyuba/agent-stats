@@ -265,7 +265,7 @@ async fn poll_quota(state: Arc<State>) {
     let server = state
         .config
         .quota_server_uid
-        .unwrap_or_else(|| rustix::process::geteuid().as_raw());
+        .unwrap_or_else(agent_mcp_fs::effective_uid);
     let polled = quota::fetch(path, server)
         .await
         .and_then(|result| quota::parse_snapshot(&result));

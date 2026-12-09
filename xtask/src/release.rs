@@ -1,13 +1,14 @@
 //! Explicit release operations. Local preparation never commits, tags or pushes.
-use crate::{Project, Result, capture, json, run, text};
+//! Repository, CHANGELOG heading and version-line helpers come from `agent-mcp-xtask`.
+use crate::{Project, Result, capture, helper, json, run, text};
 use agent_mcp_delivery::{Manifest, verify};
+use agent_mcp_xtask::{bump_workspace_version, repo_valid, unreleased_heading};
 use clap::Subcommand;
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    process::Command,
     time::{Duration, Instant},
 };
 #[derive(Subcommand)]
@@ -33,48 +34,6 @@ pub enum Release {
         #[arg(long)]
         result_file: Option<PathBuf>,
     },
-}
-fn repo_valid(repo: &str) -> bool {
-    let parts: Vec<_> = repo.split('/').collect();
-    parts.len() == 2
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && p.len() <= 100
-                && p.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        })
-}
-/// Accept both `## Unreleased` and the bracketed Keep-a-Changelog heading form.
-fn unreleased_heading(changelog: &str) -> Result<&'static str> {
-    ["## Unreleased", "## [Unreleased]"]
-        .into_iter()
-        .find(|h| changelog.matches(h).count() == 1)
-        .ok_or("expected exactly one Unreleased section".into())
-}
-/// Replace the `version` key of `[workspace.package]` in place, preserving key
-/// order, inline tables and comments; None when that exact line is absent.
-fn bump_workspace_version(source: &str, from: &str, to: &str) -> Option<String> {
-    let mut in_package = false;
-    let mut bumped = false;
-    let mut out = source
-        .lines()
-        .map(|line| {
-            if line.trim_start().starts_with('[') {
-                in_package = line.trim() == "[workspace.package]";
-            }
-            if in_package && !bumped && line.trim() == format!("version = \"{from}\"") {
-                bumped = true;
-                format!("version = \"{to}\"")
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if source.ends_with('\n') {
-        out.push('\n');
-    }
-    bumped.then_some(out)
 }
 fn prepare(project: &Project, version: &str, apply: bool) -> Result<()> {
     let old = semver::Version::parse(&project.version)?;
@@ -195,12 +154,9 @@ fn publish(project: &Project, directory: PathBuf) -> Result<()> {
             "protocol::",
         ],
     ] {
-        if !Command::new("cargo")
-            .current_dir(&project.root)
+        if !helper(&project.root, "cargo")
             .args(args)
             .env("MCP_TEST_BINARY", &binary)
-            .env_remove("GH_TOKEN")
-            .env_remove("GITHUB_TOKEN")
             .status()?
             .success()
         {
@@ -538,13 +494,10 @@ pub fn execute(project: &Project, command: Release) -> Result<()> {
 /// binary, so a renamed module cannot turn acceptance into a run of zero tests.
 fn require_tests(root: &Path, package: &str, filters: &[&str]) -> Result<()> {
     for filter in filters {
-        let output = Command::new("cargo")
-            .current_dir(root)
+        let output = helper(root, "cargo")
             .args([
                 "test", "--frozen", "-p", package, "--test", "it", "--", "--list", filter,
             ])
-            .env_remove("GH_TOKEN")
-            .env_remove("GITHUB_TOKEN")
             .output()?;
         let selected = String::from_utf8_lossy(&output.stdout)
             .lines()
@@ -555,47 +508,4 @@ fn require_tests(root: &Path, package: &str, filters: &[&str]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "Test assertions fail explicitly")]
-mod tests {
-    use super::*;
-    #[test]
-    fn repository_scope() {
-        assert!(repo_valid("DKotsyuba/agent-example"));
-        for r in ["x", "x/y/z", "x/y?token=a", "/x", "https://github.com/x/y"] {
-            assert!(!repo_valid(r));
-        }
-    }
-    #[test]
-    fn unreleased_heading_forms() {
-        assert_eq!(
-            unreleased_heading("# C\n\n## Unreleased\n\n### Added\n- x\n").unwrap(),
-            "## Unreleased"
-        );
-        assert_eq!(
-            unreleased_heading("# C\n\n## [Unreleased]\n\n### Added\n- x\n").unwrap(),
-            "## [Unreleased]"
-        );
-        assert!(unreleased_heading("# C\nno headings\n").is_err());
-    }
-    #[test]
-    fn version_bump_changes_exactly_one_line() {
-        let source = "# top comment\n[workspace]\nmembers = [\"xtask\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nclap = { version = \"4.5\", features = [\"derive\"] }\n";
-        let bumped = bump_workspace_version(source, "0.1.0", "0.1.1").unwrap();
-        assert_eq!(
-            bumped
-                .lines()
-                .zip(source.lines())
-                .filter(|(a, b)| a != b)
-                .count(),
-            1
-        );
-        assert_eq!(
-            bumped,
-            source.replacen("version = \"0.1.0\"", "version = \"0.1.1\"", 1)
-        );
-        assert!(bump_workspace_version(source, "9.9.9", "1.0.0").is_none());
-    }
 }

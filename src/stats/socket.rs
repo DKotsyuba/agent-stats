@@ -48,7 +48,7 @@ impl Drop for Endpoint {
 
 /// Bind under a trusted directory and recover only an owned, demonstrably stale socket.
 pub(super) async fn bind(path: &Path) -> Result<(UnixListener, Endpoint), Error> {
-    config::directory(path.parent().ok_or(Error("unsafe_socket"))?, false)?;
+    config::socket_directory(path.parent().ok_or(Error("unsafe_socket"))?)?;
     let lock = config::lock(&path.with_extension("lock"))?;
     if config::existing_socket(path)? {
         match timeout(IO_TIMEOUT, UnixStream::connect(path)).await {
@@ -76,7 +76,7 @@ pub(super) async fn bind(path: &Path) -> Result<(UnixListener, Endpoint), Error>
 /// its own policy.
 pub(super) fn authorized(stream: &UnixStream, config: &Config) -> bool {
     stream.peer_cred().is_ok_and(|peer| {
-        let (owner, peer) = (rustix::process::geteuid().as_raw(), peer.uid());
+        let (owner, peer) = (agent_mcp_fs::effective_uid(), peer.uid());
         allowed_uid(owner, &config.allowed_uids, peer)
             || config
                 .rating_uids
@@ -143,7 +143,7 @@ async fn dispatch(input: &[u8], peer: u32, state: Arc<State>) -> Result<Value, E
     if request.version != 1 {
         return Err(Error("unsupported_version"));
     }
-    let owner = rustix::process::geteuid().as_raw();
+    let owner = agent_mcp_fs::effective_uid();
     let config = &state.config;
     let operation = match request.operation {
         Operation::RateResult(rating) => {
