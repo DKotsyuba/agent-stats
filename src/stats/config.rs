@@ -257,7 +257,9 @@ mod tests {
     #[test]
     fn socket_directory_policy_is_unchanged() {
         let base = tempfile::tempdir().expect("tempdir");
-        let shared = base.path().join("shared");
+        // The shared policy refuses symlinked ancestors (macOS TMPDIR lives under /var -> /private/var).
+        let root = base.path().canonicalize().expect("canonical tempdir");
+        let shared = root.join("shared");
         fs::create_dir(&shared).expect("shared dir");
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).expect("mode");
         socket_directory(&shared).expect("shared traversal");
@@ -267,7 +269,7 @@ mod tests {
             "unsafe_directory"
         );
         assert_eq!(
-            socket_directory(&base.path().join("absent"))
+            socket_directory(&root.join("absent"))
                 .expect_err("absent")
                 .code(),
             "unsafe_directory"

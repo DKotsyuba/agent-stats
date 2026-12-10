@@ -31,6 +31,8 @@
   directory check from the shared library `agent-mcp-fs` (same source, pinned by commit). The
   state-directory policy stays local because it keeps accepting special mode bits.
 
+- The socket directory check now uses agent-mcp-fs and refuses a socket parent reached through a symlinked ancestor (for example macOS `/var` → `/private/var`); use the canonical path.
+
 ## 0.5.0
 
 ### Added
