@@ -1,10 +1,10 @@
 //! Service admission settings, private state and credential validation.
 use super::{Error, normalize};
+use agent_mcp_fs::{DirectoryAction, DirectoryPolicy};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
-    io::Read,
     net::SocketAddr,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -119,7 +119,7 @@ pub(super) fn secret(path: &Path) -> Result<Vec<u8>, Error> {
         .map_err(|_| Error("credential_open_failed"))?;
     if !metadata.is_file()
         || metadata.mode() & 0o7777 != 0o600
-        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.uid() != agent_mcp_fs::effective_uid()
     {
         return Err(Error("unsafe_credential"));
     }
@@ -135,39 +135,38 @@ pub(super) fn secret(path: &Path) -> Result<Vec<u8>, Error> {
 
 /// Read a bounded local file and reject a truncated input.
 fn read(file: File, limit: usize) -> std::io::Result<Vec<u8>> {
-    let mut contents = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut contents)?;
-    if contents.len() > limit {
-        return Err(std::io::Error::other("file too large"));
-    }
-    Ok(contents)
+    agent_mcp_fs::read_bounded(file, limit as u64)
 }
 
-/// Create the private SQLite directory or verify an existing one.
+/// Create the private SQLite directory or verify an existing one. Kept local rather than the
+/// shared exact-mode policy, which also refuses the special setgid/setuid/sticky bits that
+/// this check ignores on an existing directory.
 pub(super) fn private_dir(path: &Path) -> Result<(), Error> {
     match DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => (),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
         Err(_) => return Err(Error("state_directory_failed")),
     }
-    directory(path, true)
-}
-
-/// Require a service-owned directory. The socket parent may permit group traversal.
-pub(super) fn directory(path: &Path, private: bool) -> Result<(), Error> {
     let metadata = fs::symlink_metadata(path).map_err(|_| Error("unsafe_directory"))?;
-    let mode = metadata.mode();
     if !metadata.is_dir()
-        || metadata.uid() != rustix::process::geteuid().as_raw()
-        || if private {
-            mode & 0o777 != 0o700
-        } else {
-            mode & 0o022 != 0
-        }
+        || metadata.uid() != agent_mcp_fs::effective_uid()
+        || metadata.mode() & 0o777 != 0o700
     {
         return Err(Error("unsafe_directory"));
     }
     Ok(())
+}
+
+/// Require a service-owned socket parent. Group traversal and read bits are permitted;
+/// group and other write bits are refused.
+pub(super) fn socket_directory(path: &Path) -> Result<(), Error> {
+    agent_mcp_fs::private_dir(
+        path,
+        DirectoryPolicy::RejectGroupOtherWrite,
+        DirectoryAction::Existing,
+    )
+    .map(|_| ())
+    .map_err(|_| Error("unsafe_directory"))
 }
 
 /// Return whether the socket path is vacant or has a service-owned stale candidate.
@@ -175,7 +174,7 @@ pub(super) fn existing_socket(path: &Path) -> Result<bool, Error> {
     match fs::symlink_metadata(path) {
         Ok(metadata)
             if metadata.file_type().is_socket()
-                && metadata.uid() == rustix::process::geteuid().as_raw() =>
+                && metadata.uid() == agent_mcp_fs::effective_uid() =>
         {
             Ok(true)
         }
@@ -197,7 +196,7 @@ pub(super) fn lock(path: &Path) -> Result<File, Error> {
         .map_err(|_| Error("lock_open_failed"))?;
     if !file.metadata().is_ok_and(|metadata| {
         metadata.is_file()
-            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.uid() == agent_mcp_fs::effective_uid()
             && metadata.mode() & 0o777 == 0o600
     }) {
         return Err(Error("unsafe_lock"));
@@ -213,6 +212,7 @@ pub(super) fn lock(path: &Path) -> Result<File, Error> {
 )]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     /// The shipped example parses, also with its optional task and quota settings enabled.
     #[test]
@@ -229,6 +229,50 @@ mod tests {
         assert_eq!(
             config.prices_file,
             Path::new("/etc/agent-stats/prices.toml")
+        );
+    }
+
+    /// The state directory is created 0700, refuses other permission bits, and keeps
+    /// accepting special bits (a setgid parent lends them to new directories too).
+    #[test]
+    fn state_directory_policy_is_unchanged() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let fresh = base.path().join("fresh");
+        private_dir(&fresh).expect("created");
+        assert_eq!(fs::metadata(&fresh).expect("mode").mode() & 0o777, 0o700);
+        let open = base.path().join("open");
+        fs::create_dir(&open).expect("open dir");
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).expect("mode");
+        assert_eq!(
+            private_dir(&open).expect_err("mode 0755").code(),
+            "unsafe_directory"
+        );
+        let setgid = base.path().join("setgid");
+        fs::create_dir(&setgid).expect("setgid dir");
+        fs::set_permissions(&setgid, fs::Permissions::from_mode(0o2700)).expect("mode");
+        private_dir(&setgid).expect("special bits stay accepted");
+    }
+
+    /// The socket parent refuses group/other write bits and permits shared traversal.
+    #[test]
+    fn socket_directory_policy_is_unchanged() {
+        let base = tempfile::tempdir().expect("tempdir");
+        // The shared policy refuses symlinked ancestors (macOS TMPDIR lives under /var -> /private/var).
+        let root = base.path().canonicalize().expect("canonical tempdir");
+        let shared = root.join("shared");
+        fs::create_dir(&shared).expect("shared dir");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).expect("mode");
+        socket_directory(&shared).expect("shared traversal");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).expect("mode");
+        assert_eq!(
+            socket_directory(&shared).expect_err("group write").code(),
+            "unsafe_directory"
+        );
+        assert_eq!(
+            socket_directory(&root.join("absent"))
+                .expect_err("absent")
+                .code(),
+            "unsafe_directory"
         );
     }
 }
