@@ -17,19 +17,16 @@ rmcp = { version = "=3.9.0", default-features = false, features = ["server", "tr
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "time", "process"] }
-sha2 = "0.10"
+sha2 = "0.11"
 fs2 = "0.4"
-toml = "0.8"
+toml = "1.1"
 semver = "1"
 tempfile = "3"
-# Pinned by commit; tag presentation-v0.1.0.
-agent-mcp-presentation = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "bab67012f88415827031f34c1d8fac1ebb94f0f8" }
-# Pinned by commit; tag delivery-v0.1.0.
-agent-mcp-delivery = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "1da2084b9e8373e75789ce4d535f0188d0f8112c" }
-# Pinned by commit; tag xtask-v0.1.0.
-agent-mcp-xtask = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "cdb7d3a157498562b8256f020305234512824e76" }
-# Pinned by commit; tag fs-v0.1.0.
-agent-mcp-fs = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "8cacfa3ab40bee9c5b7ce87fe573071180948b40" }
+# Every shared crate is pinned to one reviewed commit; post-v0.1.0 upgrade.
+agent-mcp-presentation = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "3781521ad822a8b6a47d5fca264c2ee08ef4ca81" }
+agent-mcp-delivery = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "3781521ad822a8b6a47d5fca264c2ee08ef4ca81" }
+agent-mcp-xtask = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "3781521ad822a8b6a47d5fca264c2ee08ef4ca81" }
+agent-mcp-fs = { git = "https://github.com/DKotsyuba/agent-mcp-libs", rev = "3781521ad822a8b6a47d5fca264c2ee08ef4ca81" }
 
 [package]
 name = "agent-stats"
