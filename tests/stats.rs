@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const TOKEN: &str = "fixture-ingest-token-123456789012345";
@@ -35,8 +35,47 @@ impl Drop for ChildGuard {
 struct Service {
     _child: ChildGuard,
     home: tempfile::TempDir,
+    /// Kept alive with the service: the socket lives in this short directory.
+    _socket_home: tempfile::TempDir,
     port: u16,
     socket: PathBuf,
+}
+
+/// Largest Unix socket path, the `sun_path` array without its terminator.
+const MAX_SOCKET_PATH: usize = 107;
+
+/// A private temp root whose service socket path fits the Unix limit. `AGENT_RUN_TEST_SOCKET_TMP`
+/// selects one; otherwise the temp root is used when it is short enough, then the runtime dir.
+fn socket_root() -> PathBuf {
+    let fits = |root: &Path| {
+        root.join(".tmpXXXXXX").join("read.sock").as_os_str().len() <= MAX_SOCKET_PATH
+    };
+    if let Some(set) = std::env::var_os("AGENT_RUN_TEST_SOCKET_TMP") {
+        let root = fs::canonicalize(set).expect("AGENT_RUN_TEST_SOCKET_TMP exists");
+        assert!(
+            fits(&root),
+            "AGENT_RUN_TEST_SOCKET_TMP is too long for a socket path: {}",
+            root.display()
+        );
+        return root;
+    }
+    let temp = std::env::temp_dir();
+    let temp = fs::canonicalize(&temp).unwrap_or(temp);
+    if fits(&temp) {
+        return temp;
+    }
+    let runtime = fs::canonicalize(
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .expect("temp root too long for a socket path and no XDG_RUNTIME_DIR"),
+    )
+    .expect("runtime dir");
+    assert!(
+        fits(&runtime),
+        "no short directory for a socket: {}",
+        runtime.display()
+    );
+    runtime
 }
 
 impl Service {
@@ -67,7 +106,12 @@ impl Service {
             .local_addr()
             .expect("local address")
             .port();
-        let socket = home.path().join("read.sock");
+        let socket_home = tempfile::Builder::new()
+            .prefix(".tmp")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(socket_root())
+            .expect("socket directory");
+        let socket = socket_home.path().join("read.sock");
         let config = home.path().join("stats.toml");
         fs::write(
             &config,
@@ -82,22 +126,33 @@ impl Service {
                 .args(["serve", "--config"])
                 .arg(&config)
                 .stdin(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .expect("spawn service"),
         );
-        for _ in 0..200 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
             if UnixStream::connect(&socket).is_ok() {
                 return Self {
                     _child: child,
                     home,
+                    _socket_home: socket_home,
                     port,
                     socket,
                 };
             }
-            assert!(child.0.try_wait().expect("child status").is_none());
+            if let Some(status) = child.0.try_wait().expect("child status") {
+                panic!(
+                    "service exited before its socket was ready: {status}; {}",
+                    stderr_of(&mut child)
+                );
+            }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("service socket did not become ready");
+        panic!(
+            "service socket did not become ready; {}",
+            stderr_of(&mut child)
+        );
     }
 
     /// Issue a one-shot raw HTTP request and return the response status.
@@ -154,6 +209,20 @@ impl Service {
         assert_eq!(value["ok"], true);
         value["data"].clone()
     }
+}
+
+/// End a failed service, then read what it printed; the cause must reach the test output.
+fn stderr_of(child: &mut ChildGuard) -> String {
+    let _ = child.0.kill();
+    let _ = child.0.wait();
+    let mut stderr = String::new();
+    let _ = child
+        .0
+        .stderr
+        .take()
+        .expect("piped stderr")
+        .read_to_string(&mut stderr);
+    stderr
 }
 
 /// Create a file with the same permissions expected for deployed credentials.
