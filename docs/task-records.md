@@ -1,23 +1,22 @@
 # Task records v1: the contract between Run, Stats and Hub
 
-Status: normative contract for OWNER-FIXES items 5–6 (steps 5.1–5.6; 5.8 is
-dropped). Contract version 1, dated 2026-12-03.
+Status: normative contract, version 1.
 
-| Role | Product | Steps |
-| --- | --- | --- |
-| Producer: computes one record per terminal execution and pushes it | Agent Run | 5.1–5.3 |
-| Store and aggregator: validates, keeps, folds and serves records | Agent Stats | 5.4–5.5 |
-| Reader: renders task statistics | Agent Hub | 5.6 |
+| Role | Product |
+| --- | --- |
+| Producer: computes one record per terminal execution and pushes it | Agent Run |
+| Store and aggregator: validates, keeps, folds and serves records | Agent Stats |
+| Reader: renders task statistics | Agent Hub |
 
 The machine-readable record schema is
 [`schemas/task-record.v1.json`](../schemas/task-record.v1.json). This text
 states the intent and the schema enforces the shape. If they disagree, fix both
 in the same change.
 
-**[FIXTURE]** marks a fact that must be confirmed from a recorded fixture of
-the live harness before 5.2 merges. The default stated next to the marker
-applies until then. All markers are listed again in
-[§15](#15-open-confirmations).
+**[FIXTURE]** marks a harness fact that is assumed rather than confirmed from a
+recorded fixture. The default stated next to the marker applies until it is
+confirmed. All markers are listed again in
+[§15](#15-unconfirmed-harness-facts).
 
 ## 1. Invariants
 
@@ -103,8 +102,8 @@ exported records.
   `prepare_failed`, `supervisor_*`.
 - `lost` and `cancelled` executions are never model-attributable. A
   `timed_out` execution is attributable only through its `failure_kind`.
-- 5.2 checks the list against live Run's failure-kind catalog (Run 0.37.x)
-  and reports any kind that is missing or new.
+- The producer checks the list against its failure-kind catalog and reports any
+  kind that is missing or new.
 
 ## 4. Task record v1
 
@@ -112,10 +111,10 @@ Example record:
 
 ```json
 {
-  "record_version": 1, "agent_id": "ag-20261203-105322-cdd7329fb6", "sequence": 2,
+  "record_version": 1, "agent_id": "ag-20261203-000000-0000000001", "sequence": 2,
   "revision": 3, "metrics_version": 1, "producer": "agent-run/0.38.0",
   "harness": "claude-code", "provider": "zai", "model": "glm-5.4", "effort": "low",
-  "profile": "glm-5.4-low", "tier": "C", "account": "zai-main", "quota_keys": ["zai-main::coding"],
+  "profile": "glm-5.4-low", "tier": "C", "account": "example-account", "quota_keys": ["example-account::coding"],
   "status": "succeeded", "failure_kind": null, "finish_status": "done", "attempts": 1,
   "resume_reason": "rework", "next_resume_reason": null, "next_resume_unix_ns": null,
   "replaces_agent_id": null, "replaced_by_agent_id": null,
@@ -148,7 +147,7 @@ Record fields:
 | `metrics_version` | int ≥ 1 | | never null | constant `1`: definitions in §5–§7 |
 | `producer` | label | | never null | `agent-run/<package version>` |
 | `harness` | enum | | never null | runtime mapping (§3) |
-| `provider` | label | | the execution has no provider binding (legacy) | the provider name of the execution's binding, as recorded at admission. 5.2 names the exact column and adds a fixture. |
+| `provider` | label | | the execution has no provider binding (legacy) | the provider name of the execution's binding, as recorded at admission. |
 | `model` | label | | never null | `agents.model` |
 | `effort` | label | | effort unspecified | requested effort, as Run views show it |
 | `profile` | label | | never null | `agents.profile` |
@@ -246,8 +245,7 @@ All values cover every attempt of the execution.
   neither inside a tool nor idle, so it also includes harness start-up, API
   queueing and retries.
 - **api** = the harness-reported API time, for Claude only. It is the
-  cross-check for model. 5.2 reports `model_ms / api_ms` on the three
-  reference Claude transcripts. There is no hard bound in v1, and `task_stats`
+  cross-check for model. There is no hard bound in v1, and `task_stats`
   returns both distributions.
 - **first edit** = `call_at` of the first edit event (§7.3) minus
   `started_at`.
@@ -268,7 +266,7 @@ All values cover every attempt of the execution.
   - `order` is the minimum `seq` over its rows.
   - `call_at` is the maximum `at` over its `tool_call` rows, which is when the
     input was complete.
-  - `turn_ref` is the last non-null `turn_ref` (§8.4).
+  - `turn_ref` is the last non-null `turn_ref` (§8.2).
 - **Result.** The first `tool_result` row with the same key gives `result_at`,
   `error` (column `error = 1`), the content length in bytes, and
   `content_complete`.
@@ -277,9 +275,9 @@ All values cover every attempt of the execution.
   - Claude: `mcp__agent_run_worker__*`;
   - Codex: `agent_run_worker/*`;
   - OpenCode: `agent_run_worker_*` **[FIXTURE]**.
-- **Subagent calls.** **[FIXTURE]** Check whether Run journals Claude subagent
-  (`Task`/`Agent`) inner calls. If it does, 5.1 also records the parent marker
-  and 5.2 excludes them. Until confirmed, journaled calls count.
+- **Subagent calls.** **[FIXTURE]** Whether Run journals Claude subagent
+  (`Task`/`Agent`) inner calls is unconfirmed. If it does, the producer records a
+  parent marker and excludes them. Until confirmed, journaled calls count.
 
 ### 6.2 Tool classes
 
@@ -418,8 +416,8 @@ for the harness (§7.4) is null. Otherwise it is a number, and 0 means
 
 `turns_with_tools`, `batched_turns`, `seq_single_reads` and the record's
 `model_calls` are null unless the execution is **turn-ref-journaled**. That
-holds when the execution started after 5.1's migration was applied, on a
-harness whose `turn_ref` 5.1 populates (§8.4). For such an execution,
+holds when the execution was journaled with `turn_ref` on a
+harness that populates it (§8.2). For such an execution,
 `model_calls` is the number of distinct non-null `turn_ref` over its
 assistant and `tool_call` rows.
 
@@ -471,83 +469,21 @@ An **edit event** is one of:
 | `tool_calls`, `failed_tool_calls`, `edits`, `shell_calls`, `shell_edits`, `shell_unparsed`, `test_runs`, `test_reruns_without_edit`, `polls`, `huge_outputs` | measured | measured | measured. Only `command` and MCP calls carry error flags. `polls` counts shell polls only until `poll_output` is confirmed. |
 | `reads`, `ranged_reads`, `short_ranged_reads`, `median_range_lines`, `rereads`, `max_same_file_reads` | measured | measured | measured from shell `read` segments (Codex has no read tool) |
 | `shell_reads`, `shell_log_reads`, `shell_searches` | measured | measured | **null**: shell is Codex's normal read and search path |
-| `turns_with_tools`, `batched_turns`, `seq_single_reads`, and record `model_calls` | measured (Claude `message.id`) | measured **[FIXTURE]** (§8.4) | **null**: Run sees no per-response id. If a fixture shows one, 5.1 may populate `turn_ref` and these become measured. |
+| `turns_with_tools`, `batched_turns`, `seq_single_reads`, and record `model_calls` | measured (Claude `message.id`) | measured **[FIXTURE]** (§8.2) | **null**: Run sees no per-response id. If a fixture shows one, the producer may populate `turn_ref` and these become measured. |
 
-Parity check (5.2): on the three reference Claude transcripts, Run's work
-metrics equal those of the fixed `glm_overhead.py` (step 3a). Any difference
-is resolved by aligning both with this section.
+Parity check: on recorded Claude transcripts, the producer's work metrics must
+equal an independent implementation of this section; any difference is resolved
+by aligning both with this section.
 
-## 8. Run changes (5.1–5.3)
+## 8. Producer requirements
 
-### 8.1 Migration (047 or the next free number), additive
+The producer (Agent Run) projects, exports and revises records as follows. Its
+internal storage and tool surface are not part of this contract.
 
-- New columns on `agents`:
-  - `resume_reason TEXT CHECK (resume_reason IN ('rework','follow_up','next_step'))`;
-  - `replaces_agent_id TEXT`;
-  - `rate_reminded_at REAL`.
-- `agent_verdicts(execution_id PRIMARY KEY, verdict CHECK IN ('accept','reject'), reason, note, at)`.
-  It holds the latest verdict per execution.
-- `task_records(execution_id PRIMARY KEY, agent_id, sequence, revision, record_json, exported_revision, export_error, updated_at)`.
-- `messages.turn_ref TEXT` on `assistant` and `tool_call` rows (§8.4).
-- `task_records` rows expire with their execution under Run's history
-  retention.
-
-### 8.2 Tool changes (CLI, MCP and socket parity)
-
-**`resume.reason`**
-
-- Optional, one of `rework`, `follow_up`, `next_step`. The CLI flag is
-  `--reason`.
-- It is stored on the new execution.
-- The replay hash includes `reason` only when it is present, so hashes of
-  existing replays without a reason do not change. An exact replay with a
-  different reason is an intent mismatch, like any other changed field.
-
-**`start.replaces`**
-
-- Optional: the `agent_id` this new agent replaces (escalation to another
-  model, or a retry). It is accepted on `start` and on each `start-batch`
-  job. The CLI flag is `--replaces`.
-- Validation:
-  - the named agent exists;
-  - the caller could `resume` it;
-  - its latest execution is terminal;
-  - it has not already been replaced.
-- Errors: unknown agent, `replaces_not_terminal`, `already_replaced`.
-- The replay hash includes `replaces` only when it is present.
-- Effect: the new execution stores `replaces_agent_id`, and the replaced
-  agent's latest execution record is re-projected with
-  `replaced_by_agent_id`.
-
-**`rate`** (new)
-
-```json
-{"agent_id": "ag-20261203-105322-cdd7329fb6", "verdict": "reject", "reason": "wrong_solution", "note": "≤200 chars", "sequence": 2}
-```
-
-| Argument | Meaning |
-| --- | --- |
-| `agent_id` (required) | public agent id; an old execution alias is also accepted |
-| `verdict` (required) | `accept` or `reject` |
-| `reason` | `verdict_reason` enum, allowed with either verdict |
-| `note` | at most 200 characters, no control characters. It stays in Run and is never exported. |
-| `sequence` | the execution to rate. The default is the agent's latest execution, which must be terminal. |
-
-- CLI: `agent-run rate <AGENT_ID> <accept|reject> [--reason R] [--note TEXT] [--sequence N]`.
-- Authorization is the same as `resume` for that agent.
-- Errors: unknown agent, `sequence_not_found`, `not_terminal`, `invalid_reason`,
-  `invalid_note`.
-- Result: `{agent_id, sequence, verdict, reason, replaced, rated_at}`, where
-  `replaced` is true when an earlier, different verdict was overwritten.
-- `rate` is an idempotent upsert with no request id. Repeating the same
-  verdict, reason and note changes nothing and does not bump the revision. A
-  different value replaces the verdict and bumps the revision.
-- Rework is not a verdict. Fix rounds are `resume reason=rework`.
-
-### 8.3 Projection and exporter
+### 8.1 Projection and exporter
 
 **Projection.** Run projects a record at the terminal commit and on the
-triggers in §2, reading its own tables the way `run_stats::project` does.
+triggers in §2, reading its own tables.
 
 **Configuration.** `[stats] socket = "/run/agent-stats/read.sock"` and
 `export = false` by default. `export = true` enables the exporter.
@@ -579,39 +515,16 @@ sends one `record_task` per connection, sequentially:
   Revisions that arrive after Run's history expiry (14 days or 100 lineages)
   are lost; this is accepted.
 
-### 8.4 `turn_ref`
+### 8.2 `turn_ref`
 
 `turn_ref` is set on `assistant` and `tool_call` rows. It must identify one
 model response, which is one API call, and never a user turn.
 
 | Harness | `turn_ref` |
 | --- | --- |
-| `claude-code` | the native `message.id`. The batched lines 20–26 of the GLM reference transcript share one id. |
+| `claude-code` | the native `message.id`. Batched tool calls from one response share one id. |
 | `opencode` | the assistant message id of the tool part. **[FIXTURE]** If one assistant message spans several model steps (`step-start` and `step-finish` parts), use `<messageID>#<step index>`. |
 | `codex` | null in v1. The turn id is a user turn and item ids are per item. **[FIXTURE]** Look for a per-response id. |
-
-### 8.5 UserPromptSubmit reminder
-
-At most one line is added to the orchestrator session's UserPromptSubmit
-context. The context keeps its changed-only rule.
-
-```text
-Unrated: ag-20261203-105322-cdd7329fb6 (glm-5.4, C), ag-20261203-111502-0a1b2c3d4e (claude-sonnet-5-5, -) — agent-run rate <id> accept|reject
-```
-
-- An entry is `<agent_id> (<model>, <tier letter or ->)`. Entries are joined
-  by `, `, and the line ends with ` — agent-run rate <id> accept|reject`.
-- **Candidates** are agents whose latest execution meets all of these:
-  - it belongs to this orchestrator session;
-  - `status = succeeded`;
-  - it has no verdict, no later execution and no replacement;
-  - `finished_at` lies in [now − 48 h, now − 10 min];
-  - `rate_reminded_at` is null.
-- At most 3 entries are shown, oldest `finished_at` first, with ties broken by
-  `agent_id`. Run sets `rate_reminded_at` on each named execution when it
-  emits the line, so each execution is named at most once.
-- The line is at most 512 bytes. Trailing entries are dropped until it fits,
-  but at least one entry is kept. With no candidates there is no line.
 
 ## 9. Task units and outcomes (Stats, read time)
 
@@ -809,7 +722,7 @@ including LF. For every other peer it stays 4096.
 | `write_failed` | storage error, including disk full | none |
 
 **Storage.** Stats stores the validated record as canonical JSON (sorted
-keys) plus whatever indexed columns 5.4 needs, at least `finished_ns`,
+keys) plus whatever indexed columns it needs, at least `finished_ns`,
 `agent_id`, `model` and `received_ns`. Reads return the stored values
 unchanged.
 
@@ -978,7 +891,7 @@ account with a stored plan.
 
 ## 13. Retention, folding and quota estimates
 
-### 13.1 Retention and folding (owner decision 2)
+### 13.1 Retention and folding
 
 **Task records.**
 
@@ -999,7 +912,7 @@ account with a stored plan.
   - `count`, the `status` and `finish_status` counts, and `priced`;
   - for each `dist` metric of §12.1: `n`, `n_zero`, `sum`, and a histogram of
     the positive values;
-    - histograms use step 1a's 1%-relative log-bucket encoding, shared code
+    - histograms use the 1%-relative log-bucket encoding of the rollup tables, shared code
       (γ = (1+0.01)/(1−0.01), index ⌈log_γ v⌉);
     - the encoding must represent values below 1, for example USD and
       seconds;
@@ -1025,7 +938,7 @@ account with a stored plan.
 - `model_stats.ratings` reads the rows. If `model_stats` gains windows longer
   than 30 days, it also adds the `rating_day` days inside the window.
 
-### 13.2 Quota % per task (5.5, an estimate)
+### 13.2 Quota % per task (an estimate)
 
 **Polling.**
 
@@ -1036,7 +949,7 @@ account with a stored plan.
   - `5h` for a period of 18,000 s (Codex `min300` included);
   - `7d` for 604,800 s (`min10080` included);
   - `<n>s` for any other period.
-- **[5.5]** confirm that the key equals Run's `attempt_quota_keys` format
+- **[FIXTURE]** Confirm that the key equals Run's `attempt_quota_keys` format
   (`<account>::<lane>`) and that the account label matches Run's `account`.
 
 **Cycles** (`quota_cycles`, kept 400 days).
@@ -1071,8 +984,7 @@ account with a stored plan.
 
 - Use the driver with the lower `k_cv`. A tie, or `model_calls` being
   unavailable (Codex), selects `usd`.
-- This generalizes the plan's GLM rule: GLM keys are where `model_calls`
-  is expected to win.
+- Keys whose provider bills per call are where `model_calls` is expected to win.
 
 **Estimate.**
 
@@ -1102,14 +1014,14 @@ account with a stored plan.
   their key's median error; null without validation.
 - `upper_bound` is true when any contributing account is shared with the
   owner (`owner_reserve = true` in Quota). The owner's own use inflates k.
-  **[5.5]** confirm where Quota exposes `owner_reserve`.
+  **[FIXTURE]** Confirm where Quota exposes `owner_reserve`.
 - Hub labels `quota_pct` as an estimate and shows `median_rel_error` next to
   it.
 
-### 13.3 Subscription cost and value (0.5.1)
+### 13.3 Subscription cost and value
 
 The API list price is not what a subscription costs: the owner pays a plan price and
-gets a quota allowance. Agent Quota 0.5.0 carries an optional owner-entered `plan` on
+gets a quota allowance. Agent Quota (0.5.0 and later) carries an optional owner-entered `plan` on
 each account of `pace_snapshot` (`{price_usd, period, set_at, …}`; absent or null
 means no plan).
 
@@ -1162,46 +1074,24 @@ clients ignore them, and Hub already ignores unknown response fields.
 - `outcome_rules` (Stats) changes when §3's failure list or §9 changes.
 
 **Release order.** Stats with tasks first (idle until Run exports), then Run
-with `export = false`, then enable export, then Hub. Hub 5.6 starts from
+with `export = false`, then enable export, then Hub, which can start from
 fixtures shaped like §12.
 
-**Steps and checks.**
+## 15. Unconfirmed harness facts
 
-| Step | Must show |
-| --- | --- |
-| 5.1 | Run parity for the new fields on CLI, MCP and socket; the replay hash is unchanged for requests without `reason` or `replaces`; `turn_ref` on Claude fixtures, including the batched lines 20–26; all [FIXTURE] items resolved |
-| 5.2 | Records validate against the schema; all §4 cross-field rules hold; the parity check of §7.4; null availability per §7.4; a fixture for each harness |
-| 5.3 | Exporter result handling and backoff; resend after `write_timeout` returns `unchanged`; backfill; reminder selection, cap and once-only rule |
-| 5.4 | Every `record_task` result and error code; idempotency under replay and reordering; fold-and-delete atomicity and no double count across the 30-day edge; derived ratings never overwrite `explicit`; `prices.toml` validation and lookup precedence |
-| 5.5 | Cycle finalization, the well-covered filter, driver choice, leave-one-out validation, `upper_bound` |
-| 5.6 | Rendering of nulls, `percentile_method`, `implicit_ok` shown apart from accepted, `quota_pct` labeled as an estimate |
+Each item uses the stated default until it is confirmed from a recorded fixture.
 
-## 15. Open confirmations
-
-| # | Item | Owner | Default until confirmed |
-| --- | --- | --- | --- |
-| F1 | OpenCode tool names and input fields (§6.2), read `offset` base, default read length | 5.2 | the table as written |
-| F2 | OpenCode `turn_ref`: message id versus step granularity (§8.4) | 5.1 | message id |
-| F3 | Codex per-response id for `turn_ref` | 5.1 | none: turn metrics and `model_calls` are null |
-| F4 | Codex journaled `command` string form (§6.3 step 1) | 5.2 | the unwrap rule handles both |
-| F5 | Codex `inputTokens` includes cached tokens; `outputTokens` includes reasoning (§4.1) | 5.2 | yes, the OpenAI convention |
-| F6 | Codex and OpenCode worker-protocol tool names (§6.1) | 5.2 | `agent_run_worker/*`, `agent_run_worker_*` |
-| F7 | Whether Claude subagent inner calls are journaled (§6.1) | 5.1 | counted |
-| F8 | Codex output polling (`write_stdin`) is visible (§6.2) | 5.2 | shell polls only |
-| F9 | Run journal content cap ≥ 20,000 bytes (§7.3) | 5.2 | `content_complete = 0` also counts as huge |
-| F10 | Live failure-kind catalog versus the model-attributable list, and the `partial` → `status` mapping (§3, §4) | 5.2 | the list as written |
-| F11 | Whether Claude `num_turns` equals the count of distinct `message.id` | 5.2 | both are reported |
-| F12 | Quota key and account label match; source of `owner_reserve` (§13.2) | 5.5 | key equality is assumed |
-
-## 16. Owner decisions applied (2026-12-03)
-
-1. Stats stores the Run account label: the record's `account` and
-   `quota_keys`.
-2. Retention: task records and ratings are kept in full for 30 days, then
-   folded into daily aggregates kept 400 days (§13.1). Aggregates use step
-   1a's histogram.
-3. A resume without a reason is `unknown` and is never a failure (§3, §9).
-4. `implicit_ok` is reported separately and is not counted as accepted (§9,
-   §12.1).
-5. There is no diff-to-main signal; 5.8 is dropped.
-6. There is no GLM enforcement hook in this contract.
+| # | Item | Default until confirmed |
+| --- | --- | --- |
+| F1 | OpenCode tool names and input fields (§6.2), read `offset` base, default read length | the table as written |
+| F2 | OpenCode `turn_ref`: message id versus step granularity (§8.2) | message id |
+| F3 | Codex per-response id for `turn_ref` | none: turn metrics and `model_calls` are null |
+| F4 | Codex journaled `command` string form (§6.3 step 1) | the unwrap rule handles both |
+| F5 | Codex `inputTokens` includes cached tokens; `outputTokens` includes reasoning (§4.1) | yes, the OpenAI convention |
+| F6 | Codex and OpenCode worker-protocol tool names (§6.1) | `agent_run_worker/*`, `agent_run_worker_*` |
+| F7 | Whether Claude subagent inner calls are journaled (§6.1) | counted |
+| F8 | Codex output polling (`write_stdin`) is visible (§6.2) | shell polls only |
+| F9 | Run journal content cap ≥ 20,000 bytes (§7.3) | `content_complete = 0` also counts as huge |
+| F10 | Live failure-kind catalog versus the model-attributable list, and the `partial` → `status` mapping (§3, §4) | the list as written |
+| F11 | Whether Claude `num_turns` equals the count of distinct `message.id` | both are reported |
+| F12 | Quota key and account label match; source of `owner_reserve` (§13.2) | key equality is assumed |
