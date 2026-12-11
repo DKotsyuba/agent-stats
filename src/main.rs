@@ -389,17 +389,61 @@ fn qualification() -> &'static str {
     })
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match Cli::parse().command {
+fn main() -> ExitCode {
+    let command = Cli::parse().command;
+    #[cfg(unix)]
+    if let Commands::Serve { .. } = command {
+        return serve_main(command);
+    }
+    match start_runtime("startup") {
+        Ok(runtime) => runtime.block_on(run(command)),
+        Err(()) => ExitCode::FAILURE,
+    }
+}
+
+/// Build the default multi-thread runtime; a start failure is reported as `{context}: …` with
+/// a failed exit status. Tokio starts its worker threads here and reports a thread the OS
+/// cannot spawn only as a panic. Unwinding from it deadlocks in the half-built pool, so the
+/// hook ends the process with a clean error instead; this is a start failure, not a defect.
+fn start_runtime(context: &'static str) -> Result<tokio::runtime::Runtime, ()> {
+    const START_FAILED: &str = "runtime_start_failed";
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |_| {
+        eprintln!("{context}: {START_FAILED}");
+        std::process::exit(1);
+    }));
+    let built = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build();
+    std::panic::set_hook(hook);
+    built.map_err(|_| {
+        eprintln!("{context}: {START_FAILED}");
+    })
+}
+
+/// Serve with a runtime whose start failure is reported like any other service error.
+#[cfg(unix)]
+fn serve_main(command: Commands) -> ExitCode {
+    let Commands::Serve { config } = command else {
+        return ExitCode::FAILURE;
+    };
+    let Ok(runtime) = start_runtime("serve") else {
+        return ExitCode::FAILURE;
+    };
+    match runtime.block_on(stats::serve(&config)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("serve: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(command: Commands) -> ExitCode {
+    match command {
+        // Routed to `serve_main` before a runtime exists.
         #[cfg(unix)]
-        Commands::Serve { config } => match stats::serve(&config).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("serve: {error}");
-                ExitCode::FAILURE
-            }
-        },
+        Commands::Serve { .. } => ExitCode::FAILURE,
         #[cfg(unix)]
         Commands::Stats {
             socket,
