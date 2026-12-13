@@ -239,3 +239,46 @@ fn missing_lock_is_not_recreated_by_default() {
     install(&b, &h, &bin, recovery).unwrap();
     assert_eq!(current(&h), PathBuf::from("releases/0.2.0"));
 }
+
+/// Exercise the published bootstrap with a synthetic Linux release and no network.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_bootstrap_verifies_downloads_before_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
+    let result = std::process::Command::new("/bin/bash")
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("TMPDIR", dir.path())
+        .env("PATH", "/usr/bin:/bin")
+        .arg("-c")
+        .arg(
+            r#"
+set -eu
+mkdir assets
+asset=agent-stats-x86_64-unknown-linux-gnu
+printf '#!/bin/sh\ntest "$1" = self-install && touch "$HOME/ran"\n' > "assets/$asset"
+echo '{}' > assets/release-manifest.json
+(cd assets && sha256sum "$asset" release-manifest.json > SHA256SUMS)
+gh() { return 1; }
+curl() { cp "$HOME/assets/${16##*/}" "${18}"; }
+export -f gh curl
+bash "$1" --version 0.5.3
+test -f ran
+rm ran
+echo changed >> "assets/$asset"
+if bash "$1" --version 0.5.3; then exit 1; fi
+test ! -e ran
+"#,
+        )
+        .arg("bootstrap-test")
+        .arg(script)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
