@@ -71,19 +71,16 @@ pub(super) async fn bind(path: &Path) -> Result<(UnixListener, Endpoint), Error>
     Ok((listener, endpoint))
 }
 
-/// Admit only configured UIDs and the service user, before any request bytes are read.
-/// A UID listed only for ratings or task writes is admitted so it can write; every op re-checks
-/// its own policy.
-pub(super) fn authorized(stream: &UnixStream, config: &Config) -> bool {
-    stream.peer_cred().is_ok_and(|peer| {
-        let (owner, peer) = (agent_mcp_fs::effective_uid(), peer.uid());
-        allowed_uid(owner, &config.allowed_uids, peer)
-            || config
-                .rating_uids
-                .as_deref()
-                .is_some_and(|uids| uids.contains(&peer))
-            || config.task_writer_uids.contains(&peer)
-    })
+/// Get the kernel UID of an admitted peer before reading any request bytes.
+pub(super) fn admitted_peer(stream: &UnixStream, config: &Config) -> Option<u32> {
+    let peer = stream.peer_cred().ok()?.uid();
+    let allowed = allowed_uid(agent_mcp_fs::effective_uid(), &config.allowed_uids, peer)
+        || config
+            .rating_uids
+            .as_deref()
+            .is_some_and(|uids| uids.contains(&peer))
+        || config.task_writer_uids.contains(&peer);
+    allowed.then_some(peer)
 }
 
 /// Apply the service owner and explicitly configured UID policy.
@@ -99,16 +96,16 @@ fn may_rate(owner: u32, allowed: &[u32], rating: Option<&[u32]>, peer: u32) -> b
     }
 }
 
-/// Process one admitted connection with independently bounded frame and write times.
-pub(super) async fn connection(mut stream: UnixStream, state: Arc<State>) {
-    let peer = stream.peer_cred().map(|peer| peer.uid());
+/// Process one admitted connection using its kernel UID and bounded frame and write times.
+pub(super) async fn connection(mut stream: UnixStream, peer: u32, state: Arc<State>) {
     // The kernel peer UID selects the frame limit before any byte is read.
-    let limit = match &peer {
-        Ok(uid) if state.config.task_writer_uids.contains(uid) => MAX_TASK_REQUEST,
-        _ => MAX_REQUEST,
+    let limit = if state.config.task_writer_uids.contains(&peer) {
+        MAX_TASK_REQUEST
+    } else {
+        MAX_REQUEST
     };
-    let result = match (timeout(IO_TIMEOUT, line(&mut stream, limit)).await, peer) {
-        (Ok(Ok(input)), Ok(peer)) => dispatch(&input, peer, state).await,
+    let result = match timeout(IO_TIMEOUT, line(&mut stream, limit)).await {
+        Ok(Ok(input)) => dispatch(&input, peer, state).await,
         _ => Err(Error("invalid_request")),
     };
     let reply = match result {
@@ -288,13 +285,13 @@ mod tests {
         let uid = peer.peer_cred().expect("kernel peer credentials").uid();
         let other = uid ^ 1;
         let config = Config::default();
-        assert!(authorized(&peer, &config));
+        assert_eq!(admitted_peer(&peer, &config), Some(uid));
         let other_config = Config {
             allowed_uids: vec![other],
             ..Config::default()
         };
         // The service user is always admitted; a task writer is admitted by its list alone.
-        assert!(authorized(&peer, &other_config));
+        assert_eq!(admitted_peer(&peer, &other_config), Some(uid));
         assert!(!allowed_uid(other, &[], uid));
         assert!(!allowed_uid(other, &[other ^ 2], uid));
         assert!(allowed_uid(other, &[uid], uid));

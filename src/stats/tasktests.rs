@@ -510,7 +510,6 @@ fn quota_calibration_pipeline() {
                 reset_ns: reset,
                 observed_ns: first + at * 300 * SECOND,
                 owner_reserve: true,
-                plan: None,
             });
         }
         let mut task = record(
@@ -525,8 +524,15 @@ fn quota_calibration_pipeline() {
         insert(&mut conn, task);
     }
     // Nothing is due until 2 h after a reset.
-    let early =
-        quota::store(&mut conn, &polls[..59], base + period + HOUR_NS, None).expect("store");
+    let early = quota::store(
+        &mut conn,
+        Some(&polls[..59]),
+        None,
+        base + period + HOUR_NS,
+        None,
+        true,
+    )
+    .expect("store");
     assert_eq!(
         early,
         quota::Stored {
@@ -534,19 +540,44 @@ fn quota_calibration_pipeline() {
             cycles: 0
         }
     );
-    let stored = quota::store(&mut conn, &polls, NOW, None).expect("store");
+    // A repeat with no inserted polls still finalizes a cycle once enough time has passed.
+    let due = quota::store(
+        &mut conn,
+        Some(&polls[..59]),
+        None,
+        base + period + 2 * HOUR_NS,
+        None,
+        false,
+    )
+    .expect("finalize by elapsed time");
+    assert_eq!(
+        due,
+        quota::Stored {
+            polls: 0,
+            cycles: 1
+        }
+    );
+    let stored = quota::store(&mut conn, Some(&polls), None, NOW, None, false).expect("store");
     assert_eq!(
         stored,
         quota::Stored {
             polls: 59 * 4,
-            cycles: 5
+            cycles: 4
         }
     );
-    // A repeated poll stores and finalizes nothing new.
+    // A repeated poll with unchanged inputs neither rewrites calibration nor finalizes cycles.
+    conn.execute_batch(
+        "CREATE TRIGGER forbid_idle_calibration BEFORE DELETE ON quota_calibration
+         BEGIN SELECT RAISE(FAIL, 'unexpected calibration'); END;",
+    )
+    .expect("install regression guard");
     assert_eq!(
-        quota::store(&mut conn, &polls, NOW, None).expect("repeat"),
+        quota::store(&mut conn, Some(&polls), None, NOW, None, false).expect("repeat"),
         quota::Stored::default()
     );
+    assert!(quota::store(&mut conn, Some(&[]), None, NOW, None, true).is_err());
+    conn.execute_batch("DROP TRIGGER forbid_idle_calibration")
+        .expect("remove regression guard");
     let report = quota::report(&conn).expect("report");
     let entry = &report["keys"][0];
     assert_eq!(entry["quota_key"], key);
@@ -576,7 +607,7 @@ fn quota_calibration_pipeline() {
     insert(&mut conn, overlap);
     conn.execute("DELETE FROM quota_cycles", [])
         .expect("refinalize");
-    quota::store(&mut conn, &[], NOW, None).expect("store");
+    quota::store(&mut conn, Some(&[]), None, NOW, None, true).expect("store");
     let entry = &quota::report(&conn).expect("report")["keys"][0];
     assert_eq!(entry["validation_n"], 1);
     // Expiry removes polls after 30 days and cycles after 400 days.
