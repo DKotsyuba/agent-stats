@@ -117,6 +117,7 @@ stricter preconditions and the recovery steps:
 - A retained executable must keep owner read and execute bits; `self-install` writes new ones as exactly 0755.
 Binary rollback preserves the service database and credentials. The installer preserves user data. The service expires raw samples and hourly rollups after 30 days, daily rollups after 400 days. Task records and ratings are folded into daily aggregates after 30 days, which are kept 400 days; quota polls are kept 30 days and quota cycles 400 days. Rollups are built from the raw samples when 0.4.0 first starts; a later downgrade and re-upgrade needs the `meta` row `rollup_definition` deleted so they are rebuilt.
 
+CI runs the native check and package jobs on Ubuntu 24.04 x86-64.
 CI restores Cargo dependency builds and a versioned cargo-deny tool cache. Successful
 main check jobs warm the check cache; an independent main-only package job warms
 optimized package dependencies without uploading or publishing a release. This
@@ -134,7 +135,11 @@ waits for both to succeed, then preserves environment approval and tests the
 downloaded payload's exact bytes. Packaging does not enable release publication
 or establish native host qualification.
 
-The release workflow is guarded by release.enabled=false and qualification settings in family.toml.
+The release workflow targets `x86_64-unknown-linux-gnu` on Ubuntu 24.04 and checks
+`release.enabled` and the qualification settings in `family.toml`. The host
+qualification is based on the Linux gates and installed 0.5.2 candidate built from
+`c04749eeb4b00445b42f025f43911c11a7b79785` (binary SHA-256
+`9694a64c632e9bf08b3b972467b293c945172cf933ac7cb85c843da636621fa1`).
 Version preparation is `cargo xtask release prepare VERSION --apply`; inspect/commit the changes,
 then create and push an annotated tag yourself. Publishing tests the exact shipped executable.
 

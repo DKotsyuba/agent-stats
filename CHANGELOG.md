@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.2
+
 ### Added
 
 - `scripts/prices/openrouter-prices.py` with a daily `agent-stats-prices` timer: refreshes `prices.toml` from the public OpenRouter price list (record model ids mapped by vendor prefix; a failed fetch keeps the previous file).
