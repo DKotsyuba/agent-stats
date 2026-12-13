@@ -1109,14 +1109,14 @@ account with a stored plan.
 ### 13.3 Subscription cost and value (0.5.1)
 
 The API list price is not what a subscription costs: the owner pays a plan price and
-gets a quota allowance. Agent Quota 0.5.0 carries an optional owner-entered `plan` on
-each account of `pace_snapshot` (`{price_usd, period, set_at, …}`; absent or null
-means no plan).
+gets a quota allowance. Stats reads owner-entered plans from Agent Quota's
+authenticated `plan_list` operation, independently of usable window observations.
 
 **Plans** (`quota_plans`).
 
-- Each poll stores the latest plan per account: `price_usd`, `period` (`month` or
-  `year`), `set_at_ns`. A missing plan is tolerated and changes nothing.
+- A valid plan list replaces the cached plans with the latest `price_usd`, `period`
+  (`month` or `year`) and `set_at_ns`. A cleared plan disappears from that list.
+  A failed or unsupported plan read leaves cached prices unchanged.
 - `window_price` of a window = `price_usd × period_seconds / period_seconds_of_plan`,
   with 30.44 days for `month` and 365.25 days for `year`.
 

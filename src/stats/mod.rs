@@ -23,6 +23,7 @@ use ring::{digest, hmac};
 use serde_json::{Value, json};
 pub(crate) use socket::call;
 use std::{
+    collections::BTreeMap,
     fmt,
     path::{Path, PathBuf},
     sync::{
@@ -157,8 +158,12 @@ enum Write {
         i64,
         oneshot::Sender<Result<(taskstore::Upsert, u64), Error>>,
     ),
-    /// Observations of one Agent Quota poll and the poll time.
-    Quota(Vec<quota::Poll>, i64),
+    /// Independent, validated window and plan reads from Agent Quota.
+    Quota {
+        polls: Option<Vec<quota::Poll>>,
+        plans: Option<BTreeMap<String, quota::Plan>>,
+        now: i64,
+    },
     Expire,
 }
 
@@ -192,6 +197,9 @@ fn writer(
     prices: &prices::Prices,
 ) {
     let mut pairing = codex::Pairing::default();
+    // Refresh from retained data on the first successful window poll after startup.
+    let mut quota_dirty = true;
+    let mut quota_prices = None;
     while let Some(message) = queue.blocking_recv() {
         match message {
             Write::Batch(mut batch, reply) => {
@@ -219,8 +227,14 @@ fn writer(
             Write::Task(checked, now, reply) => {
                 let result = taskstore::record(&mut conn, &checked, now);
                 match &result {
-                    Ok((taskstore::Upsert::Inserted, _)) => counters.tasks_inserted.add(1),
-                    Ok((taskstore::Upsert::Updated, _)) => counters.tasks_updated.add(1),
+                    Ok((taskstore::Upsert::Inserted, _)) => {
+                        quota_dirty = true;
+                        counters.tasks_inserted.add(1);
+                    }
+                    Ok((taskstore::Upsert::Updated, _)) => {
+                        quota_dirty = true;
+                        counters.tasks_updated.add(1);
+                    }
                     Ok((taskstore::Upsert::Unchanged, _)) => counters.tasks_unchanged.add(1),
                     Ok((taskstore::Upsert::Stale, _)) => counters.tasks_stale.add(1),
                     Err(error) if error.0 == "revision_conflict" => {}
@@ -228,11 +242,28 @@ fn writer(
                 }
                 let _ = reply.send(result);
             }
-            Write::Quota(polls, now) => {
+            Write::Quota { polls, plans, now } => {
                 let table = prices.current(counters);
-                match quota::store(&mut conn, &polls, now, table.as_deref()) {
+                let polls = polls.as_deref();
+                let prices_changed = match (&quota_prices, &table) {
+                    (None, None) => false,
+                    (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
+                    _ => true,
+                };
+                match quota::store(
+                    &mut conn,
+                    polls,
+                    plans.as_ref(),
+                    now,
+                    table.as_deref(),
+                    quota_dirty || prices_changed,
+                ) {
                     Ok(stored) => {
-                        counters.quota_polls.add(1);
+                        if polls.is_some() {
+                            counters.quota_polls.add(1);
+                            quota_dirty = false;
+                            quota_prices = table;
+                        }
                         counters.quota_cycles_finalized.add(stored.cycles);
                     }
                     Err(_) => counters.quota_poll_failures.add(1),
@@ -243,6 +274,7 @@ fn writer(
                 let table = prices.current(counters);
                 match store::expire(&mut conn, now_ns(), table.as_deref()) {
                     Ok(expired) => {
+                        quota_dirty |= expired.folded.tasks != 0 || expired.quota != 0;
                         counters.pruned.add(expired.samples + expired.quota);
                         counters
                             .pruned_rollups
@@ -250,14 +282,18 @@ fn writer(
                         counters.tasks_folded.add(expired.folded.tasks);
                         counters.ratings_folded.add(expired.folded.ratings);
                     }
-                    Err(_) => counters.retention_failed.add(1),
+                    Err(_) => {
+                        // Retention steps commit independently, so a failed pass may still remove inputs.
+                        quota_dirty = true;
+                        counters.retention_failed.add(1);
+                    }
                 }
             }
         }
     }
 }
 
-/// Poll Agent Quota once and queue the observations; a failure only counts.
+/// Queue the available window snapshot or current plan list from Agent Quota.
 async fn poll_quota(state: Arc<State>) {
     let Some(path) = &state.config.quota_socket else {
         return;
@@ -266,16 +302,27 @@ async fn poll_quota(state: Arc<State>) {
         .config
         .quota_server_uid
         .unwrap_or_else(agent_mcp_fs::effective_uid);
-    let polled = quota::fetch(path, server)
-        .await
-        .and_then(|result| quota::parse_snapshot(&result));
-    let queued = polled.and_then(|polls| {
-        state
+    let (snapshot, plan_list) = tokio::join!(
+        quota::fetch(path, server, "pace_snapshot"),
+        quota::fetch(path, server, "plan_list"),
+    );
+    let polls = snapshot
+        .and_then(|result| quota::parse_snapshot(&result))
+        .ok();
+    let plans = plan_list
+        .and_then(|result| quota::parse_plan_list(&result))
+        .ok();
+    let snapshot_failed = polls.is_none();
+    let queue_failed = (polls.is_some() || plans.is_some())
+        && state
             .writer
-            .try_send(Write::Quota(polls, now_ns()))
-            .map_err(|_| Error("busy"))
-    });
-    if queued.is_err() {
+            .try_send(Write::Quota {
+                polls,
+                plans,
+                now: now_ns(),
+            })
+            .is_err();
+    if snapshot_failed || queue_failed {
         state.counters.quota_poll_failures.add(1);
     }
 }
@@ -349,12 +396,14 @@ pub(crate) async fn serve(path: &Path) -> Result<(), Error> {
             }
             accepted = read_listener.accept() => {
                 let Ok((stream, _)) = accepted else { break Err(Error("socket_accept_failed")) };
-                if !socket::authorized(&stream, &state.config) {
-                    state.counters.socket_denied.add(1);
-                } else if socket_tasks.len() >= MAX_SOCKET_CONNECTIONS {
-                    state.counters.connection_dropped.add(1);
+                if let Some(peer) = socket::admitted_peer(&stream, &state.config) {
+                    if socket_tasks.len() >= MAX_SOCKET_CONNECTIONS {
+                        state.counters.connection_dropped.add(1);
+                    } else {
+                        socket_tasks.spawn(socket::connection(stream, peer, state.clone()));
+                    }
                 } else {
-                    socket_tasks.spawn(socket::connection(stream, state.clone()));
+                    state.counters.socket_denied.add(1);
                 }
             }
         }

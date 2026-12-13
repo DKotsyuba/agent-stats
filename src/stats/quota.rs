@@ -20,11 +20,11 @@ use tokio::{
     time::timeout,
 };
 
-/// Interval between `pace_snapshot` polls.
+/// Interval between Agent Quota polls.
 pub(super) const POLL_INTERVAL: Duration = Duration::from_secs(300);
 /// Deadline for one poll, connect to last byte.
 const POLL_TIMEOUT: Duration = Duration::from_secs(5);
-/// Largest accepted `pace_snapshot` response.
+/// Largest accepted Agent Quota response.
 const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
 /// A cycle is finalized this long after its reset, so records of tasks spanning it can arrive.
 const FINALIZE_AFTER_NS: i64 = 2 * HOUR_NS;
@@ -49,7 +49,7 @@ const MONTH_S: f64 = 30.44 * 86_400.0;
 /// Seconds of a yearly plan period.
 const YEAR_S: f64 = 365.25 * 86_400.0;
 
-/// The owner-entered subscription plan of one account, as carried by `pace_snapshot`.
+/// The owner-entered subscription plan of one account, as carried by `plan_list`.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Plan {
     pub price_usd: f64,
@@ -58,7 +58,7 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    /// Parse an account's `plan`; absent, null or invalid means no plan.
+    /// Parse the price, billing period and timestamp of one stored plan.
     fn parse(value: &Value) -> Option<Self> {
         let price_usd = value["price_usd"]
             .as_f64()
@@ -70,7 +70,7 @@ impl Plan {
         Some(Self {
             price_usd,
             period: period.into(),
-            set_at_ns: seconds_ns(&value["set_at"]).unwrap_or(0),
+            set_at_ns: seconds_ns(&value["set_at"])?,
         })
     }
 
@@ -183,8 +183,6 @@ pub(super) struct Poll {
     pub reset_ns: i64,
     pub observed_ns: i64,
     pub owner_reserve: bool,
-    /// The account's subscription plan, when the owner entered one.
-    pub plan: Option<Plan>,
 }
 
 /// Convert finite, non-negative epoch seconds to nanoseconds.
@@ -213,7 +211,6 @@ pub(super) fn parse_snapshot(result: &Value) -> Result<Vec<Poll>, Error> {
         let owner_reserve = account["bindings"]
             .as_array()
             .is_some_and(|bindings| bindings.iter().any(|binding| !binding["reserve"].is_null()));
-        let plan = Plan::parse(&account["plan"]);
         for window in account["windows"].as_array().into_iter().flatten() {
             let (Some(lane), Some(kind)) = (window["lane"].as_str(), window["window"].as_str())
             else {
@@ -246,15 +243,37 @@ pub(super) fn parse_snapshot(result: &Value) -> Result<Vec<Poll>, Error> {
                 reset_ns: (reset + RESET_GRAIN_NS / 2).div_euclid(RESET_GRAIN_NS) * RESET_GRAIN_NS,
                 observed_ns: observed,
                 owner_reserve,
-                plan: plan.clone(),
             });
         }
     }
     Ok(polls)
 }
 
-/// Read one `pace_snapshot` from Agent Quota, verifying the server's kernel UID first.
-pub(super) async fn fetch(path: &Path, server_uid: u32) -> Result<Value, Error> {
+/// Decode the full stored plan list. A missing, invalid or duplicate plan fails the
+/// whole read so it cannot clear previously cached prices.
+pub(super) fn parse_plan_list(result: &Value) -> Result<BTreeMap<String, Plan>, Error> {
+    let invalid = || Error("invalid_quota_plan_list");
+    result["plan_revision"].as_u64().ok_or_else(invalid)?;
+    let mut plans = BTreeMap::new();
+    for row in result["plans"].as_array().ok_or_else(invalid)? {
+        let account = row["account"]
+            .as_str()
+            .filter(|account| super::normalize::label(account))
+            .ok_or_else(invalid)?;
+        let plan = Plan::parse(row).ok_or_else(invalid)?;
+        if plans.insert(account.to_owned(), plan).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(plans)
+}
+
+/// Read one fixed method from Agent Quota, verifying the server's kernel UID first.
+pub(super) async fn fetch(
+    path: &Path,
+    server_uid: u32,
+    method: &'static str,
+) -> Result<Value, Error> {
     timeout(POLL_TIMEOUT, async {
         let mut stream = UnixStream::connect(path)
             .await
@@ -263,7 +282,7 @@ pub(super) async fn fetch(path: &Path, server_uid: u32) -> Result<Value, Error> 
             return Err(Error("quota_untrusted"));
         }
         stream
-            .write_all(b"{\"version\":1,\"method\":\"pace_snapshot\",\"accounts\":[]}\n")
+            .write_all(format!("{}\n", json!({"version": 1, "method": method})).as_bytes())
             .await
             .map_err(|_| Error("quota_unavailable"))?;
         let mut frame = Vec::new();
@@ -271,9 +290,15 @@ pub(super) async fn fetch(path: &Path, server_uid: u32) -> Result<Value, Error> 
             .read_until(b'\n', &mut frame)
             .await
             .map_err(|_| Error("quota_unavailable"))?;
+        if frame.pop() != Some(b'\n') {
+            return Err(Error("invalid_quota_snapshot"));
+        }
         let reply: Value =
             serde_json::from_slice(&frame).map_err(|_| Error("invalid_quota_snapshot"))?;
-        if reply["version"].as_u64() != Some(1) || !reply["result"].is_object() {
+        if reply["version"].as_u64() != Some(1)
+            || reply.get("error").is_some()
+            || !reply["result"].is_object()
+        {
             return Err(Error("invalid_quota_snapshot"));
         }
         Ok(reply["result"].clone())
@@ -289,14 +314,37 @@ pub(super) struct Stored {
     pub cycles: usize,
 }
 
-/// Store new observations, finalize due cycles and recompute calibration in one transaction.
+/// Store available Quota inputs in one transaction. A successful window poll finalizes
+/// due cycles and recalibrates when observations, retained tasks or API prices changed.
 pub(super) fn store(
     conn: &mut Connection,
-    polls: &[Poll],
+    polls: Option<&[Poll]>,
+    observed_plans: Option<&BTreeMap<String, Plan>>,
     now: i64,
     prices: Option<&Table>,
+    refresh_calibration: bool,
 ) -> Result<Stored, Error> {
     let tx = conn.transaction()?;
+    if let Some(observed_plans) = observed_plans
+        && plans(&tx)? != *observed_plans
+    {
+        tx.execute("DELETE FROM quota_plans", [])?;
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO quota_plans (account, price_usd, period, set_at_ns) VALUES (?, ?, ?, ?)",
+        )?;
+        for (account, plan) in observed_plans {
+            insert.execute(params![
+                account,
+                plan.price_usd,
+                plan.period,
+                plan.set_at_ns
+            ])?;
+        }
+    }
+    let Some(polls) = polls else {
+        tx.commit()?;
+        return Ok(Stored::default());
+    };
     let mut stored = 0;
     {
         let mut insert = tx.prepare_cached(
@@ -316,31 +364,16 @@ pub(super) fn store(
             ])?;
         }
     }
-    {
-        let mut upsert = tx.prepare_cached(
-            "INSERT INTO quota_plans (account, price_usd, period, set_at_ns) VALUES (?, ?, ?, ?)
-             ON CONFLICT(account) DO UPDATE SET price_usd = excluded.price_usd,
-                 period = excluded.period, set_at_ns = excluded.set_at_ns",
-        )?;
-        for (account, plan) in polls
-            .iter()
-            .filter_map(|poll| Some((account(&poll.key), poll.plan.as_ref()?)))
-        {
-            upsert.execute(params![
-                account,
-                plan.price_usd,
-                plan.period,
-                plan.set_at_ns
-            ])?;
-        }
+    let due = due_cycles(&tx, now)?;
+    if refresh_calibration || stored != 0 || !due.is_empty() {
+        let tasks = tasks(&tx, prices)?;
+        finalize(&tx, &due, &tasks, now)?;
+        calibrate(&tx, &tasks)?;
     }
-    let tasks = tasks(&tx, prices)?;
-    let cycles = finalize(&tx, now, &tasks)?;
-    calibrate(&tx, &tasks)?;
     tx.commit()?;
     Ok(Stored {
         polls: stored,
-        cycles,
+        cycles: due.len(),
     })
 }
 
@@ -443,26 +476,47 @@ impl Driver {
     }
 }
 
-/// Finalize every cycle whose reset is at least 2 h old and that has no row yet.
-fn finalize(tx: &Transaction<'_>, now: i64, tasks: &[Task]) -> Result<usize, Error> {
-    let due: Vec<(String, String, i64, i64)> = {
-        let mut statement = tx.prepare(
-            "SELECT DISTINCT p.quota_key, p.window_name, p.reset_ns, p.period_s FROM quota_polls p
-             WHERE p.reset_ns + ?1 <= ?2 AND NOT EXISTS (
-                 SELECT 1 FROM quota_cycles c WHERE c.quota_key = p.quota_key
-                 AND c.window_name = p.window_name AND c.reset_ns = p.reset_ns)",
-        )?;
-        statement
-            .query_map(params![FINALIZE_AFTER_NS, now], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?
-            .collect::<Result<_, _>>()?
-    };
+/// Identify a pending cycle by its stored window and reset time.
+struct DueCycle {
+    key: String,
+    window: String,
+    reset: i64,
+    period_s: i64,
+}
+
+/// Find cycles at least 2 h past reset that have yet to be finalized.
+fn due_cycles(tx: &Transaction<'_>, now: i64) -> Result<Vec<DueCycle>, Error> {
+    let mut statement = tx.prepare_cached(
+        "SELECT DISTINCT p.quota_key, p.window_name, p.reset_ns, p.period_s FROM quota_polls p
+         WHERE p.reset_ns + ?1 <= ?2 AND NOT EXISTS (
+             SELECT 1 FROM quota_cycles c WHERE c.quota_key = p.quota_key
+             AND c.window_name = p.window_name AND c.reset_ns = p.reset_ns)",
+    )?;
+    Ok(statement
+        .query_map(params![FINALIZE_AFTER_NS, now], |row| {
+            Ok(DueCycle {
+                key: row.get(0)?,
+                window: row.get(1)?,
+                reset: row.get(2)?,
+                period_s: row.get(3)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Freeze the due cycles using the tasks and API prices of this poll.
+fn finalize(tx: &Transaction<'_>, due: &[DueCycle], tasks: &[Task], now: i64) -> Result<(), Error> {
     let mut points = tx.prepare(
         "SELECT observed_ns, remaining FROM quota_polls
          WHERE quota_key = ? AND window_name = ? AND reset_ns = ? ORDER BY observed_ns",
     )?;
-    for (key, window, reset, period_s) in &due {
+    for DueCycle {
+        key,
+        window,
+        reset,
+        period_s,
+    } in due
+    {
         let polls: Vec<(i64, f64)> = points
             .query_map(params![key, window, reset], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -506,7 +560,7 @@ fn finalize(tx: &Transaction<'_>, now: i64, tasks: &[Task]) -> Result<usize, Err
             ],
         )?;
     }
-    Ok(due.len())
+    Ok(())
 }
 
 /// One finalized cycle.
@@ -941,32 +995,52 @@ mod tests {
         assert!(parse_snapshot(&json!({"schema_version": 2, "accounts": []})).is_err());
     }
 
-    /// A plan is carried per poll of its account; absent, null and invalid plans are none.
+    /// A fully validated plan list replaces cached prices without requiring window observations.
     #[test]
-    fn plan_parsing_and_window_price() {
-        let snapshot = json!({"schema_version": 1, "accounts": [
-            {"account": "acct", "windows": [
-                {"lane": "primary", "window": "seven_day", "period_seconds": 604800.0,
-                 "remaining_percent": 97.0, "reset_at": 1796878799.665, "observed_at": 1796320000.0}],
-             "plan": {"account": "acct", "price_usd": 200.0, "period": "month", "note": "Max",
-                      "set_at": 1796212800.0, "set_by_uid": 1000, "revision": 4}},
-            {"account": "free", "windows": [
-                {"lane": "primary", "window": "seven_day", "period_seconds": 604800.0,
-                 "remaining_percent": 97.0, "reset_at": 1796878799.665, "observed_at": 1796320000.0}],
-             "plan": null}]});
-        let polls = parse_snapshot(&snapshot).expect("snapshot");
-        let plan = polls[0].plan.as_ref().expect("plan");
-        assert_eq!((plan.price_usd, plan.period.as_str()), (200.0, "month"));
-        assert_eq!(plan.set_at_ns, 1_796_212_800_000_000_000);
-        assert!(polls[1].plan.is_none());
-        for invalid in [
-            json!({"price_usd": 0.0, "period": "month"}),
-            json!({"price_usd": 200.0, "period": "week"}),
-            json!({"period": "month"}),
+    fn subscription_price_sync() {
+        let mut conn = Connection::open_in_memory().expect("database");
+        taskstore::create(&conn).expect("task tables");
+        create(&conn).expect("quota tables");
+        let now = 1_796_320_000_000_000_000;
+        let mut plan = json!({"account": "acct", "price_usd": 200.0, "period": "month",
+                              "set_at": 1796212800.0, "revision": 4});
+        let snapshot = json!({"plan_revision": 4, "plans": [plan.clone()]});
+        let current = parse_plan_list(&snapshot).expect("plans");
+        assert_eq!(current["acct"].set_at_ns, 1_796_212_800_000_000_000);
+        store(&mut conn, None, Some(&current), now, None, false).expect("save plan");
+        assert_eq!(plans(&conn).expect("saved")["acct"].price_usd, 200.0);
+
+        for unavailable in [
+            json!({"schema_version": 1, "accounts": [{"account": "acct"}]}),
+            json!({"plan_revision": 4, "plans": [plan.clone(), plan.clone()]}),
+            json!({"plan_revision": 4, "plans": [{"account": "acct", "price_usd": 0.0}]}),
             Value::Null,
         ] {
-            assert_eq!(Plan::parse(&invalid), None);
+            assert!(parse_plan_list(&unavailable).is_err());
+            store(&mut conn, Some(&[]), None, now, None, false).expect("poll without plans");
+            assert_eq!(plans(&conn).expect("retained")["acct"].price_usd, 200.0);
         }
+
+        plan["price_usd"] = json!(100.0);
+        let snapshot = json!({"plan_revision": 5, "plans": [plan]});
+        let current = parse_plan_list(&snapshot).expect("new price");
+        store(&mut conn, None, Some(&current), now, None, false).expect("replace plan");
+        assert_eq!(
+            report(&conn).expect("report")["plans"][0]["price_usd"],
+            100.0
+        );
+
+        let snapshot = json!({"plan_revision": 6, "plans": [],
+                              "accounts": [{"account": "acct", "plan": null}]});
+        let current = parse_plan_list(&snapshot).expect("cleared price");
+        store(&mut conn, None, Some(&current), now, None, false).expect("clear plan");
+        assert!(plans(&conn).expect("cleared").is_empty());
+        assert_eq!(report(&conn).expect("report")["plans"], json!([]));
+    }
+
+    /// Billing periods prorate the plan price by the physical quota window.
+    #[test]
+    fn subscription_window_price() {
         assert_eq!(account("acct::primary"), "acct");
         assert_eq!(account("acct"), "acct");
         // A weekly window is 7/30.44 of a monthly plan, a 30-day window 30/30.44, a monthly

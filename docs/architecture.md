@@ -257,7 +257,12 @@ its overlapping share, then recomputes `quota_calibration`: k per key and
 period label from the median of the newest eight well-covered cycles (at least
 three), the driver with the lower MAD/median, and the leave-one-out error over
 solo intervals. `task_stats` reports `quota_pct` from it and the
-`quota_calibration` op returns it.
+`quota_calibration` op returns it. The same poll reads Quota's authoritative
+`plan_list` to refresh subscription prices even when the snapshot has no usable
+windows. Failed or unsupported plan reads preserve the last valid list.
+A repeated window snapshot with no due cycles skips recalibration until inputs
+change. New or revised tasks, relevant retention, and API price changes invalidate
+calibration, including the first successful window poll after startup.
 
 Status counters add `tasks_inserted`, `tasks_updated`, `tasks_unchanged`,
 `tasks_stale`, `tasks_expired`, `tasks_invalid`, `denied_task_writes`,
