@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Install the Linux x86-64 binary with the public bootstrap script and verify its checksums with either sha256sum or shasum.
+
 ## 0.5.2
 
 ### Added
