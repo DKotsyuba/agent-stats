@@ -29,7 +29,7 @@
 
 ## Single workflow and checks
 
-- `cargo xtask check` is the full non-mutating gate (requires `cargo-nextest`; set `XTASK_TEST_TMPFS=0` to keep test temporaries off tmpfs).
+- `cargo xtask check` is the full non-mutating gate (requires `cargo-nextest`; set `XTASK_TEST_TMPFS=0` to keep test temporaries off tmpfs). Its `standard check` step also runs `xtask/check-bridge-only.sh`, which refuses tracked code that writes text into an agent session without Agent Bridge; reviewed exceptions live in `bridge-only.allow`.
 - Inner loop: `cargo fmt --all --check`, `cargo check --frozen -p agent-stats --all-targets --all-features`, `cargo nextest run --frozen -p agent-stats --all-features -E 'test(<filter>)'`.
 - Targeted suites: `cargo xtask test protocol`, `cargo xtask test presentation`, `cargo xtask test delivery`.
 - Add a typed tool skeleton: `cargo xtask add-tool NAME --effect read --response entity|page|ack`.
