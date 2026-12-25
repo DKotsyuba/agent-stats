@@ -588,7 +588,7 @@ impl Cycle {
             && self.consumed >= MIN_CONSUMED_PP
             && d > 0.0
             && self.max_rise <= MAX_RISE_PP)
-            .then(|| self.consumed / d)
+            .then_some(self.consumed / d)
     }
 }
 

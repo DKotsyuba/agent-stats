@@ -201,14 +201,14 @@ impl Acc {
             values.sort_by(f64::total_cmp);
             work.insert(
                 (*name).into(),
-                json!({"n": n, "sum": sum, "mean": (n > 0).then(|| sum / n as f64),
+                json!({"n": n, "sum": sum, "mean": (n > 0).then_some(sum / n as f64),
                     "p50": if exact { task::exact(values, 0.5) } else { None }}),
             );
         }
         let (share_n, batched, turns) = fold.share;
         work.insert(
             "batched_turn_share".into(),
-            json!({"n": share_n, "pooled": (turns > 0).then(|| batched as f64 / turns as f64),
+            json!({"n": share_n, "pooled": (turns > 0).then_some(batched as f64 / turns as f64),
                 "p50": if exact { task::exact(&self.shares, 0.5) } else { None }}),
         );
         let rated: u64 = fold.outcomes[..6].iter().sum();
@@ -220,11 +220,11 @@ impl Acc {
         }
         outcome.insert(
             "mean_score".into(),
-            json!((rated > 0).then(|| fold.score_sum / rated as f64)),
+            json!((rated > 0).then_some(fold.score_sum / rated as f64)),
         );
         outcome.insert(
             "mean_rework_rounds".into(),
-            json!((fold.units > 0).then(|| fold.rework_sum as f64 / fold.units as f64)),
+            json!((fold.units > 0).then_some(fold.rework_sum as f64 / fold.units as f64)),
         );
         let denominator = fold.count - fold.status[3];
         let status: Map<String, Value> = STATUSES
