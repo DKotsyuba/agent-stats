@@ -358,6 +358,7 @@ pub(crate) enum Operation {
     clippy::expect_used,
     reason = "Test setup failures should include their cause"
 )]
+#[allow(clippy::items_after_test_module, reason = "existing file layout")]
 mod tests {
     use super::*;
     use crate::stats::{
