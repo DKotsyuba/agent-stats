@@ -8,6 +8,9 @@
 - Rust 1.101.0 builds and checks the project. New dependency releases are resolved only
   after they are a week old. Unused dependencies fail the lint check. Release
   binaries no longer contain build machine paths.
+- `openrouter-prices.py` prices Claude Opus 5.6, Claude Sonnet 5.6 and GPT-6.3
+  Astra by default. Superseded models stay, because cost is computed at read
+  time also for earlier records.
 
 ## 0.5.3
 
