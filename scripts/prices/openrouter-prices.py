@@ -22,8 +22,9 @@ from datetime import datetime, timezone
 
 URL = "https://openrouter.ai/api/v1/models"
 DEFAULT_MODELS = [
-    "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
-    "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna",
+    "claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5",
+    "claude-opus-5-5", "claude-sonnet-5-5",  # kept for the cost of earlier records
+    "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna",
     "glm-5.4", "glm-5.3", "glm-5.3-flash", "deepseek-v4.1-flash", "hy4",
 ]
 VENDORS = (("claude-", "anthropic/"), ("gpt-", "openai/"), ("glm-", "z-ai/"),
